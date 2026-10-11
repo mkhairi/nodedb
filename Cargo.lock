@@ -4424,6 +4424,7 @@ name = "nodedb-fts"
 version = "0.7.1"
 dependencies = [
  "crc32c",
+ "hashbrown 0.16.1",
  "icu_segmenter",
  "lindera",
  "nodedb-mem",
