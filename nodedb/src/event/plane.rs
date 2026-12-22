@@ -118,6 +118,8 @@ impl EventPlane {
         loops::spawn_mv_persist(&shared_state, &shutdown);
         loops::spawn_cross_shard_dispatcher(&shared_state, &shutdown);
         loops::spawn_crdt_sync_delivery(&shared_state, &shutdown);
+        loops::spawn_push_retry(&shared_state, &shutdown);
+        loops::spawn_push_sink(&shared_state, &shutdown);
 
         // Set the origin peer ID for CRDT delta packaging.
         super::crdt_sync::packager::set_origin_peer_id(shared_state.node_id);
@@ -247,6 +249,19 @@ fn publish_operator_surfaces(
         .is_err()
     {
         warn!("trigger DLQ already published; the Event Plane started twice");
+    }
+    match super::push::PushQueues::open(&shared_state.data_dir) {
+        Ok(queues) => {
+            if shared_state.push_queues.set(Arc::new(queues)).is_err() {
+                warn!("push queues already published; the Event Plane started twice");
+            }
+        }
+        Err(error) => {
+            error!(
+                %error,
+                "failed to open durable push queues; push sink and retry loop will refuse to commit offsets until queues are available"
+            );
+        }
     }
     // Coverage waits for the permission step up to these counters.
     if !shared_state

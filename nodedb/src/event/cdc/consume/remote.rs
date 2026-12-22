@@ -299,8 +299,25 @@ pub async fn consume_remote(
         }
     };
 
+    let partition_offsets = batch_tails(&events);
+    if !partition_offsets.is_empty() {
+        let stream_name = canonical_stream_name(
+            state,
+            params.database_id,
+            params.tenant_id,
+            params.stream_name,
+        );
+        state.offset_store.record_consumed_offsets(
+            params.database_id,
+            params.tenant_id,
+            &stream_name,
+            params.group_name,
+            &partition_offsets,
+        );
+    }
+
     Ok(ConsumeResult {
-        partition_offsets: batch_tails(&events),
+        partition_offsets,
         events,
         // The remote node computed its own eviction delta and cannot return
         // it here. Zero is the conservative value, never a fabricated one.
@@ -438,6 +455,8 @@ mod tests {
                 tenant_id,
                 new_value: None,
                 old_value: None,
+                new_value_mp: Default::default(),
+                old_value_mp: Default::default(),
                 schema_version: 0,
                 field_diffs: None,
                 system_time_ms: None,

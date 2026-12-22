@@ -92,12 +92,13 @@ pub(super) fn opening_forward_sub_record(
             )?,
         }));
     }
-    if let DocumentOp::PointPut {
+    let put_forward = if let DocumentOp::PointPut {
         collection,
         document_id,
         value,
         surrogate,
         resolved_sum_targets,
+        expected_version: None,
         ..
     }
     | DocumentOp::PointInsert {
@@ -110,6 +111,11 @@ pub(super) fn opening_forward_sub_record(
     } = op
         && !resolved_sum_targets.is_empty()
     {
+        Some((collection, document_id, value, surrogate))
+    } else {
+        None
+    };
+    if let Some((collection, document_id, value, surrogate)) = put_forward {
         return Ok(Some(crate::wal::RedoSubRecord {
             record_type: RecordType::Put as u32,
             payload: encode_forward_put_record(
@@ -137,6 +143,10 @@ pub(super) fn wal_append_document_op(
 ) -> crate::Result<Option<Lsn>> {
     let appended = match op {
         DocumentOp::PointPut {
+            expected_version: Some(_),
+            ..
+        } => None,
+        DocumentOp::PointPut {
             collection,
             document_id,
             value,
@@ -151,6 +161,7 @@ pub(super) fn wal_append_document_op(
             // The stamped image the apply journals carries the interval.
             // Replay skips this unstamped forward record.
             valid_time: _,
+            expected_version: None,
         } => {
             // A versioned row's stamp is decided at apply, so its write set
             // carries the stamped image and cancels this record.
@@ -236,7 +247,7 @@ pub(super) fn wal_append_document_op(
         // Plane refuses it.
         DocumentOp::InsertSelect { .. } => None,
         // Collection config: the catalog holds it.
-        DocumentOp::Register { .. } => None,
+        DocumentOp::Register { .. } | DocumentOp::RegisterBatch(_) => None,
         // A secondary index's build and purge journal themselves. Replay runs
         // each at its LSN, against the rows stored below it.
         DocumentOp::BackfillIndex {
@@ -330,6 +341,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         });
 
         let outcome = super::super::wal_append_if_write(

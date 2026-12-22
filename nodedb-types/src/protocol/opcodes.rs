@@ -168,6 +168,30 @@ pub enum OpCode {
     /// `payload` holds a zerompk
     /// [`EdgeDeleteBatch`](super::edge_batch::EdgeDeleteBatch).
     EdgeDeleteBatch = 0x9E,
+
+    // ── Optimistic document CAS ──────────────────────────────────
+    /// Point get returning the document and its `sys_from` version ordinal.
+    PointGetVersioned = 0x9F,
+    /// Conditional point put that succeeds only when current `sys_from == expected_version`.
+    PointPutIfVersion = 0xA0,
+
+    // ── Bitemporal point read & KV point RPCs ────────────────────
+    /// Point get at an optional system-time (`as_of_ms`) and/or valid-time (`valid_at_ms`).
+    PointGetAsOf = 0xA1,
+    /// Single-key KV get (returns raw MessagePack value bytes or null).
+    KvGet = 0xA2,
+    /// Single-key KV put with optional `ttl_ms`.
+    KvPut = 0xA3,
+    /// Single-key KV delete (idempotent no-op on missing key).
+    KvDel = 0xA4,
+
+    // ── Push change stream operations ────────────────────────────
+    /// Open a push change stream subscription on the current connection.
+    SubscribeChangeStream = 0xA5,
+    /// Acknowledge a processed change stream offset and replenish push credits.
+    AckChangeStream = 0xA6,
+    /// Close an active push change stream subscription.
+    UnsubscribeChangeStream = 0xA7,
 }
 
 impl OpCode {
@@ -215,6 +239,10 @@ impl OpCode {
                 | OpCode::ArrayPutBatch
                 | OpCode::EdgePutBatch
                 | OpCode::EdgeDeleteBatch
+                | OpCode::PointPutIfVersion
+                | OpCode::KvPut
+                | OpCode::KvDel
+                | OpCode::AckChangeStream
         )
     }
 }
@@ -317,6 +345,15 @@ impl TryFrom<u8> for OpCode {
             0x9C => Ok(OpCode::ArrayPutBatch),
             0x9D => Ok(OpCode::EdgePutBatch),
             0x9E => Ok(OpCode::EdgeDeleteBatch),
+            0x9F => Ok(OpCode::PointGetVersioned),
+            0xA0 => Ok(OpCode::PointPutIfVersion),
+            0xA1 => Ok(OpCode::PointGetAsOf),
+            0xA2 => Ok(OpCode::KvGet),
+            0xA3 => Ok(OpCode::KvPut),
+            0xA4 => Ok(OpCode::KvDel),
+            0xA5 => Ok(OpCode::SubscribeChangeStream),
+            0xA6 => Ok(OpCode::AckChangeStream),
+            0xA7 => Ok(OpCode::UnsubscribeChangeStream),
             other => Err(UnknownOpCode(other)),
         }
     }
@@ -417,5 +454,44 @@ mod tests {
         assert!(OpCode::CrdtListInsert.is_write());
         assert!(OpCode::CrdtListDelete.is_write());
         assert!(OpCode::CrdtListMove.is_write());
+    }
+
+    #[test]
+    fn document_cas_opcodes_roundtrip_and_write_classification() {
+        assert_eq!(OpCode::try_from(0x9F), Ok(OpCode::PointGetVersioned));
+        assert_eq!(OpCode::try_from(0xA0), Ok(OpCode::PointPutIfVersion));
+        assert_eq!(u8::from(OpCode::PointGetVersioned), 0x9F);
+        assert_eq!(u8::from(OpCode::PointPutIfVersion), 0xA0);
+        assert!(!OpCode::PointGetVersioned.is_write());
+        assert!(OpCode::PointPutIfVersion.is_write());
+    }
+
+    #[test]
+    fn point_get_as_of_and_kv_point_opcodes_roundtrip_and_write_classification() {
+        assert_eq!(OpCode::try_from(0xA1), Ok(OpCode::PointGetAsOf));
+        assert_eq!(OpCode::try_from(0xA2), Ok(OpCode::KvGet));
+        assert_eq!(OpCode::try_from(0xA3), Ok(OpCode::KvPut));
+        assert_eq!(OpCode::try_from(0xA4), Ok(OpCode::KvDel));
+        assert_eq!(u8::from(OpCode::PointGetAsOf), 0xA1);
+        assert_eq!(u8::from(OpCode::KvGet), 0xA2);
+        assert_eq!(u8::from(OpCode::KvPut), 0xA3);
+        assert_eq!(u8::from(OpCode::KvDel), 0xA4);
+        assert!(!OpCode::PointGetAsOf.is_write());
+        assert!(!OpCode::KvGet.is_write());
+        assert!(OpCode::KvPut.is_write());
+        assert!(OpCode::KvDel.is_write());
+    }
+
+    #[test]
+    fn change_stream_opcodes_roundtrip_and_write_classification() {
+        assert_eq!(OpCode::try_from(0xA5), Ok(OpCode::SubscribeChangeStream));
+        assert_eq!(OpCode::try_from(0xA6), Ok(OpCode::AckChangeStream));
+        assert_eq!(OpCode::try_from(0xA7), Ok(OpCode::UnsubscribeChangeStream));
+        assert_eq!(u8::from(OpCode::SubscribeChangeStream), 0xA5);
+        assert_eq!(u8::from(OpCode::AckChangeStream), 0xA6);
+        assert_eq!(u8::from(OpCode::UnsubscribeChangeStream), 0xA7);
+        assert!(!OpCode::SubscribeChangeStream.is_write());
+        assert!(OpCode::AckChangeStream.is_write());
+        assert!(!OpCode::UnsubscribeChangeStream.is_write());
     }
 }

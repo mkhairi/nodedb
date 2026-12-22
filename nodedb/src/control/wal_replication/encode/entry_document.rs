@@ -33,12 +33,14 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             // resolve the target row's identity itself — see `document`'s module doc.
             resolved_sum_targets,
             valid_time,
+            expected_version,
         } => document::point_put(
             collection.as_str(),
             document_id,
             document::PutBody {
                 value,
                 valid_time: *valid_time,
+                expected_version: *expected_version,
             },
             surrogate.as_u32(),
             resolved_sum_targets,
@@ -211,6 +213,7 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
             // Every replica re-derives the matches over its current state, so
             // only a current-state match replicates as a predicate.
             system_time: nodedb_types::SystemTimeScope::Current,
+            limit: None,
         } => document::bulk_delete(
             collection.as_str(),
             filters,
@@ -462,6 +465,7 @@ pub(super) fn document_write(op: &DocumentOp) -> Option<ReplicatedWrite> {
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::EstimateCount { .. }
         | DocumentOp::MaterializeScan { .. }
-        | DocumentOp::Register { .. } => return None,
+        | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_) => return None,
     })
 }

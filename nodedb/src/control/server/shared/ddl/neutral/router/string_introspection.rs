@@ -17,6 +17,7 @@ use super::super::inspect_audit;
 use super::super::metering_ddl;
 use super::super::observability;
 use super::super::org_ddl;
+use super::super::push;
 use super::super::quota_ddl;
 use super::super::scope_ddl;
 use super::super::scope_query_ddl;
@@ -39,6 +40,13 @@ enum Arm {
     ShowAuditLog,
     ShowTriggerDlq,
     RequeueTriggerDlq,
+    CreatePushProvider,
+    DropPushProvider,
+    ShowPushProviders,
+    ShowPushDevices,
+    ShowPushDeliveries,
+    TestPush,
+    RequeuePushDlq,
     ShowGrants,
     Impersonate,
     StopImpersonation,
@@ -117,6 +125,32 @@ fn classify(sql: &str, upper: &str, database_id: DatabaseId) -> Option<Arm> {
     }
     if upper.starts_with("REQUEUE TRIGGER DLQ") {
         return Some(Arm::RequeueTriggerDlq);
+    }
+    if super::route_tokens::mentions(sql, "PUSH") {
+        let t = super::route_tokens::RouteTokens::new(sql);
+        if t.leads_with(&["CREATE", "OR", "REPLACE", "PUSH", "PROVIDER"])
+            || t.leads_with(&["CREATE", "PUSH", "PROVIDER"])
+        {
+            return Some(Arm::CreatePushProvider);
+        }
+        if t.leads_with(&["DROP", "PUSH", "PROVIDER"]) {
+            return Some(Arm::DropPushProvider);
+        }
+        if t.leads_with(&["SHOW", "PUSH", "PROVIDERS"]) {
+            return Some(Arm::ShowPushProviders);
+        }
+        if t.leads_with(&["SHOW", "PUSH", "DEVICES"]) {
+            return Some(Arm::ShowPushDevices);
+        }
+        if t.leads_with(&["SHOW", "PUSH", "DELIVERIES"]) {
+            return Some(Arm::ShowPushDeliveries);
+        }
+        if t.leads_with(&["TEST", "PUSH"]) {
+            return Some(Arm::TestPush);
+        }
+        if t.leads_with(&["REQUEUE", "PUSH", "DLQ"]) {
+            return Some(Arm::RequeuePushDlq);
+        }
     }
     if upper.starts_with("SHOW GRANTS") {
         return Some(Arm::ShowGrants);
@@ -267,7 +301,7 @@ pub(super) async fn try_string(
     database_id: DatabaseId,
     read_only: bool,
 ) -> Option<Result<Vec<DdlResult>, DdlError>> {
-    if read_only && let Some(cmd) = introspection_prefix_write(upper) {
+    if read_only && let Some(cmd) = introspection_prefix_write(sql) {
         return Some(Err(read_only_ddl_error(cmd)));
     }
     let arm = classify(sql, upper, database_id)?;
@@ -311,6 +345,15 @@ pub(super) async fn try_string(
             };
             inspect::requeue_trigger_dlq(state, identity, entry_id)
         }
+        Arm::CreatePushProvider => {
+            push::create_or_replace_provider(state, identity, sql, database_id).await
+        }
+        Arm::DropPushProvider => push::drop_provider(state, identity, sql, database_id).await,
+        Arm::ShowPushProviders => push::show_providers(state, identity, database_id),
+        Arm::ShowPushDevices => push::show_devices(state, identity, sql, database_id).await,
+        Arm::ShowPushDeliveries => push::show_deliveries(state, identity, sql, database_id).await,
+        Arm::TestPush => push::test_push_send(state, identity, sql, database_id).await,
+        Arm::RequeuePushDlq => push::requeue_dlq(state, identity, sql, database_id).await,
         Arm::ShowGrants => inspect::show_grants(state, identity, &parts),
         Arm::Impersonate => impersonation::impersonate(state, identity, &parts),
         Arm::StopImpersonation => impersonation::stop_impersonation(state, identity, &parts),
@@ -409,6 +452,16 @@ fn parse_drop_index<'a>(
     if index_name.is_empty() {
         return None;
     }
+    // Only `ON <collection>` can follow. Any other tail goes to the SQL
+    // planner, which reads it or refuses it.
+    let tail: Vec<&str> = upper_tokens[cursor + 1..]
+        .iter()
+        .copied()
+        .filter(|token| *token != ";")
+        .collect();
+    if !matches!(tail.as_slice(), [] | ["ON", _]) {
+        return None;
+    }
 
     Some(collection::DropIndexRequest {
         index_name,
@@ -416,4 +469,30 @@ fn parse_drop_index<'a>(
         kind,
         database_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn routed(sql: &str) -> Option<String> {
+        parse_drop_index(sql, &sql.to_uppercase(), DatabaseId::DEFAULT)
+            .map(|request| request.index_name.to_string())
+    }
+
+    #[test]
+    fn drop_index_with_an_empty_tail_or_on_collection_takes_the_router_path() {
+        assert_eq!(routed("DROP INDEX x").as_deref(), Some("x"));
+        assert_eq!(routed("DROP INDEX x;").as_deref(), Some("x"));
+        assert_eq!(routed("DROP INDEX IF EXISTS x ON t").as_deref(), Some("x"));
+        assert_eq!(routed("DROP INDEX x ON t;").as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn drop_index_with_any_other_tail_goes_to_the_sql_planner() {
+        assert_eq!(routed("DROP INDEX x CASCADE"), None);
+        assert_eq!(routed("DROP INDEX x RESTRICT"), None);
+        assert_eq!(routed("DROP INDEX x ON t CASCADE"), None);
+        assert_eq!(routed("DROP INDEX x FOR SYSTEM_TIME AS OF 5"), None);
+    }
 }

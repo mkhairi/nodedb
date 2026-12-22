@@ -3,11 +3,38 @@
 //! Pre-dispatch policy enforcement (redaction refusal, RLS injection, snapshot
 //! pinning, and fenced permission-tree ACL) for native direct operations.
 
-use nodedb_types::protocol::NativeResponse;
+use nodedb_types::protocol::{NativeResponse, OpCode};
 
 use crate::bridge::envelope::PhysicalPlan;
 
 use super::{DispatchCtx, error_to_native, error_to_native_with_sqlstate};
+
+/// Whether `op` allocates a surrogate while its plan is built. Such a write is
+/// authorized on its exact collection first, so a refused caller binds none.
+pub(super) fn binds_surrogate(op: OpCode) -> bool {
+    matches!(
+        op,
+        OpCode::CrdtApply
+            | OpCode::CrdtListInsert
+            | OpCode::CrdtListDelete
+            | OpCode::CrdtListMove
+            | OpCode::KvIncr
+            | OpCode::KvIncrFloat
+            | OpCode::KvCas
+            | OpCode::KvGetSet
+            | OpCode::KvFieldSet
+            | OpCode::KvBatchPut
+            | OpCode::PointPut
+            | OpCode::DocumentBatchInsert
+            | OpCode::DocumentUpdate
+            | OpCode::DocumentUpsert
+            | OpCode::VectorInsert
+            | OpCode::VectorBatchInsert
+            | OpCode::EdgePut
+            | OpCode::EdgeDelete
+            | OpCode::ColumnarInsert
+    )
+}
 
 /// Map policy enforcement errors to their native protocol responses.
 ///
@@ -108,7 +135,18 @@ pub(super) async fn enforce_direct_op_policy(
             plan,
             snapshot.statement_cap(),
         ),
-        Ok(None) => {}
+        Ok(None) => {
+            if crate::control::planner::system_cut::plan_holds_unpinned_cut(plan)
+                && let Err(e) = crate::control::planner::system_cut::pin_single_plan_cuts(
+                    ctx.state,
+                    ctx.database_id(),
+                    plan,
+                )
+                .await
+            {
+                return Some(error_to_native(seq, &e));
+            }
+        }
         Err(e) => return Some(error_to_native(seq, &e)),
     }
 

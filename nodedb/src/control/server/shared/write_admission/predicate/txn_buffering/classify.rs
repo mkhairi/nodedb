@@ -43,6 +43,7 @@ pub fn plan_requires_txn_buffering(plan: &PhysicalPlan) -> bool {
             | DocumentOp::Scan { .. }
             | DocumentOp::RangeScan { .. }
             | DocumentOp::Register { .. }
+            | DocumentOp::RegisterBatch(_)
             | DocumentOp::IndexLookup { .. }
             | DocumentOp::IndexedFetch { .. }
             | DocumentOp::EstimateCount { .. }
@@ -603,6 +604,7 @@ mod tests {
                 rls_filters: Vec::new(),
                 system_time: SystemTimeScope::Current,
                 valid_at_ms: None,
+                include_version: false,
             }),
             PhysicalPlan::Document(DocumentOp::PointPut {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -615,6 +617,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             }),
             PhysicalPlan::Document(DocumentOp::PointInsert {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -769,6 +772,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit: None,
             }),
             PhysicalPlan::Document(DocumentOp::MaterializeScan {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -838,6 +842,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit: None,
             }),
             PhysicalPlan::Document(DocumentOp::BulkUpdate {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -874,6 +879,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 declared_primary_key: None,
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit: None,
             }),
         ];
         for p in &plans {
@@ -1441,6 +1447,7 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit: None,
             }),
             PhysicalPlan::Kv(KvOp::Scan {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
@@ -1664,6 +1671,7 @@ mod tests {
                 system_time: nodedb_types::SystemTimeScope::Current,
                 returning: None,
                 rls_filters: Vec::new(),
+                limit: None,
             }),
             PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),

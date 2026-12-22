@@ -20,8 +20,8 @@ pub const VERSION: u8 = 1;
 ///
 /// `tenant_id` in the header is a u64.
 pub const HEADER_LEN: usize = 52;
-/// Per-section framing overhead: origin(8) + len(4) + crc(4).
-pub const SECTION_OVERHEAD: usize = 16;
+/// Per-section framing overhead: origin(8) + len(8) + crc(4).
+pub const SECTION_OVERHEAD: usize = 20;
 /// Trailing crc.
 pub const TRAILER_LEN: usize = 4;
 
@@ -312,10 +312,10 @@ mod tests {
             .expect("push data");
         let mut bytes = writer.finalize_encrypted(&KEK).expect("encrypt");
         // Header, crypto block, origin, length and nonce precede the body.
-        let body_start = HEADER_LEN + 68 + 8 + 4 + 12;
+        let body_start = HEADER_LEN + 68 + 8 + 8 + 12;
         bytes[body_start] ^= 0xFF;
         // Recompute the body and trailer CRCs so only the AEAD tag can refuse.
-        let body_len = u32::from_le_bytes(read4(&bytes[HEADER_LEN + 68 + 8..])) as usize;
+        let body_len = u64::from_le_bytes(read8(&bytes[HEADER_LEN + 68 + 8..])) as usize;
         let body_end = body_start + body_len;
         let body_crc = crc32c::crc32c(&bytes[body_start..body_end]);
         bytes[body_end..body_end + 4].copy_from_slice(&body_crc.to_le_bytes());

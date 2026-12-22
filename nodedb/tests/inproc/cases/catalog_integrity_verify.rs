@@ -336,5 +336,15 @@ fn classify(entry: &CatalogEntry) -> VariantClass {
         CatalogEntry::DeleteOidcProvider { .. } => VariantClass::Exempt,
         CatalogEntry::RebootstrapMirror { .. } => VariantClass::Exempt,
         CatalogEntry::AdoptDeactivationTime { .. } => VariantClass::Exempt,
+        // The lockdown flag is cluster-wide state. It names no owned catalog
+        // object.
+        CatalogEntry::PutEmergencyLockdown { .. }
+        | CatalogEntry::ClearEmergencyLockdown
+        | CatalogEntry::PutRecoveryKey { .. }
+        | CatalogEntry::ClearRecoveryKey
+        | CatalogEntry::PutBlacklistEntry { .. }
+        | CatalogEntry::DeleteBlacklistEntry { .. }
+        | CatalogEntry::PutPushProvider(_)
+        | CatalogEntry::DeletePushProvider { .. } => VariantClass::Exempt,
     }
 }

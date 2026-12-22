@@ -106,6 +106,7 @@ pub(super) fn point_put(name: &str, targets: Vec<ResolvedSumTarget>) -> Physical
         resolved_sum_targets: targets,
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     })
 }
 
@@ -158,6 +159,7 @@ fn a_document_bulk_delete_of_another_collection_runs() {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: SystemTimeScope::Current,
+            limit: None,
         })
     });
 }

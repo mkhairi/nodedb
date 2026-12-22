@@ -62,6 +62,42 @@ pub(super) struct ResponsePhaseInput {
     pub late_parts: Option<super::late_parts::LateParts>,
 }
 
+struct LatePartsGuard {
+    late_parts: Option<super::late_parts::LateParts>,
+    deferred_guards: super::dispatch::DeferredGuards,
+}
+
+impl LatePartsGuard {
+    fn new(
+        late_parts: Option<super::late_parts::LateParts>,
+        deferred_guards: super::dispatch::DeferredGuards,
+    ) -> Self {
+        Self {
+            late_parts,
+            deferred_guards,
+        }
+    }
+
+    fn take(
+        &mut self,
+    ) -> (
+        Option<super::late_parts::LateParts>,
+        super::dispatch::DeferredGuards,
+    ) {
+        (self.late_parts.take(), self.deferred_guards.take())
+    }
+}
+
+impl Drop for LatePartsGuard {
+    fn drop(&mut self) {
+        if let Some(late) = self.late_parts.take()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            late.spawn(self.deferred_guards.take());
+        }
+    }
+}
+
 /// The origin a successful user data write records on the tenant's observed
 /// write-HLC.
 pub(super) struct UserWriteMark {
@@ -109,6 +145,7 @@ pub(super) async fn collect_classify_and_finish(
         user_write,
         late_parts,
     } = input;
+    let mut late_guard = LatePartsGuard::new(late_parts, deferred_guards);
 
     let vshard_u32 = vshard_id.as_u32();
     let observe = |shared: &SharedState| {
@@ -132,18 +169,10 @@ pub(super) async fn collect_classify_and_finish(
         }
         OwnedResponse::DeadlineExceeded => {
             observe(shared);
-            // The core can still apply the write: its guards stay held until
-            // its parts are journalled.
-            if let Some(late) = late_parts {
-                late.spawn(deferred_guards);
-            }
             return Err(crate::Error::DeadlineExceeded { request_id });
         }
         OwnedResponse::OverBudget { bytes } => {
             observe(shared);
-            if let Some(late) = late_parts {
-                late.spawn(deferred_guards);
-            }
             return Err(crate::Error::ExecutionLimitExceeded {
                 detail: format!(
                     "query result exceeded max_query_result_bytes \
@@ -153,9 +182,7 @@ pub(super) async fn collect_classify_and_finish(
         }
         OwnedResponse::Unmergeable { error, closed } => {
             observe(shared);
-            if let Some(late) = late_parts {
-                late.spawn(deferred_guards);
-            }
+            drop(late_guard);
             // A failed cancel holds the window and fails the write here.
             closed?;
             return Err(error);
@@ -173,6 +200,9 @@ pub(super) async fn collect_classify_and_finish(
             });
         }
     };
+
+    let (late_parts, deferred_guards) = late_guard.take();
+    drop(late_parts);
 
     // Journal every row the write reported, as the parts of its record
     // group, while its guards and its order fence are still held, then
@@ -291,9 +321,7 @@ pub(super) async fn collect_classify_and_finish(
         // clock, so a later backup here stamps a newer watermark.
         if let Some(mark) = &user_write {
             if restore_write {
-                shared
-                    .hlc_clock
-                    .update(nodedb_types::Hlc::new(mark.commit_hlc, 0));
+                fold_restore_commit_hlc(&shared.hlc_clock, mark.commit_hlc);
             } else {
                 shared.advance_tenant_write_hlc(
                     tenant_id.as_u64(),
@@ -312,6 +340,24 @@ pub(super) async fn collect_classify_and_finish(
     })
 }
 
+/// Fold the commit HLC of a write RESTORE re-issued into `clock`, unless it
+/// leads the wall clock past the accepted skew. A stamp that far ahead is no
+/// commit time, and the clock would keep it for good. Returns whether it
+/// folded.
+fn fold_restore_commit_hlc(clock: &nodedb_types::HlcClock, commit_hlc: u64) -> bool {
+    match clock.update_checked(nodedb_types::Hlc::new(commit_hlc, 0)) {
+        Ok(_) => true,
+        Err(skew) => {
+            tracing::warn!(
+                %skew,
+                "restore: a re-issued write's commit HLC leads the wall clock; \
+                 it does not move this node's clock"
+            );
+            false
+        }
+    }
+}
+
 /// Await WAL durability through `lsn` and record the wait against `database_id`.
 async fn wait_durable_timed(
     shared: &SharedState,
@@ -325,4 +371,29 @@ async fn wait_durable_timed(
         .database_metrics
         .observe_wal_commit(database_id, micros);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fold_restore_commit_hlc;
+
+    #[test]
+    fn a_restore_stamp_far_past_the_wall_leaves_the_clock() {
+        let clock = nodedb_types::HlcClock::new();
+        let before = clock.now();
+        assert!(!fold_restore_commit_hlc(&clock, 17_000_000_000_000_000_000));
+        assert!(
+            clock.peek().wall_ns < 17_000_000_000_000_000_000,
+            "the clock took a stamp that is no wall time"
+        );
+        assert!(clock.peek() >= before);
+    }
+
+    #[test]
+    fn a_restore_stamp_near_the_wall_moves_the_clock() {
+        let clock = nodedb_types::HlcClock::new();
+        let stamp = nodedb_types::wall_now_ns().saturating_add(1_000_000_000);
+        assert!(fold_restore_commit_hlc(&clock, stamp));
+        assert!(clock.peek().wall_ns >= stamp);
+    }
 }

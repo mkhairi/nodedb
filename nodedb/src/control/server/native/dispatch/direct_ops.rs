@@ -40,10 +40,11 @@ pub(crate) async fn handle_direct_op(
     };
     let tenant_id = ctx.tenant_id();
 
-    // CRDT Apply allocates a surrogate while planning, and a KV counter plans
-    // its fresh row from the catalog, which can evaluate a DEFAULT. Authorize
-    // the exact collection first.
-    if matches!(op, OpCode::CrdtApply | OpCode::KvIncr | OpCode::KvIncrFloat) {
+    // The writes below allocate surrogates while planning, and a KV counter
+    // plans its fresh row from the catalog, which can evaluate a DEFAULT.
+    // Authorize the exact collection first, so a refused caller binds no
+    // surrogate.
+    if super::direct_ops_policy::binds_surrogate(op) {
         let audit = crate::control::security::audit::ArcAuditEmitter(std::sync::Arc::clone(
             &ctx.state.audit,
         ));
@@ -373,7 +374,7 @@ pub(crate) async fn handle_direct_op(
             };
             let _request = ctx.state.tenant_request_guard(tenant_id);
             needs_top_level_metering = false;
-            return dispatch_single_task(ctx, seq, task).await;
+            return dispatch_single_task(ctx, seq, task, op == OpCode::KvGet).await;
         }
 
         let _request = ctx.state.tenant_request_guard(tenant_id);
@@ -435,7 +436,10 @@ pub(crate) async fn handle_direct_op(
                         seq,
                         apply,
                         &plans,
-                        &CalvinFoldCtx { session: &session },
+                        &CalvinFoldCtx {
+                            session: &session,
+                            no_op: false,
+                        },
                     )
                 }
                 Err(e) => error_to_native(seq, &e),
@@ -446,7 +450,7 @@ pub(crate) async fn handle_direct_op(
             let mut doc_response: Option<NativeResponse> = None;
             let mut error: Option<NativeResponse> = None;
             for task in authorized_tasks.into_tasks() {
-                let resp = dispatch_single_task(ctx, seq, task).await;
+                let resp = dispatch_single_task(ctx, seq, task, op == OpCode::KvGet).await;
                 if resp.status == nodedb_types::protocol::ResponseStatus::Error {
                     error = Some(resp);
                     break;

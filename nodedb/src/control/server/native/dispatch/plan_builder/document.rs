@@ -41,15 +41,95 @@ pub(crate) async fn build_point_get(
     fields: &TextFields,
     collection: &str,
 ) -> crate::Result<PhysicalPlan> {
+    build_point_get_inner(ctx, fields, collection, false).await
+}
+
+pub(crate) async fn build_point_get_versioned(
+    ctx: &DispatchCtx<'_>,
+    fields: &TextFields,
+    collection: &str,
+) -> crate::Result<PhysicalPlan> {
+    build_point_get_inner(ctx, fields, collection, true).await
+}
+
+pub(crate) async fn build_point_get_as_of(
+    ctx: &DispatchCtx<'_>,
+    fields: &TextFields,
+    collection: &str,
+) -> crate::Result<PhysicalPlan> {
+    let doc_id = require_doc_id(fields)?;
+    let as_of_ms = fields.as_of_ms;
+    let valid_at_ms = fields.valid_at_ms;
+    let system_time = match as_of_ms {
+        Some(ms) => nodedb_types::SystemTimeScope::AsOf(ms),
+        None => nodedb_types::SystemTimeScope::Current,
+    };
+    let catalog = ctx.state.credentials.catalog();
+    let Some(stored) = catalog.get_collection(
+        ctx.database_id(),
+        ctx.identity.tenant_id.as_u64(),
+        collection,
+    )?
+    else {
+        return Err(crate::Error::CollectionNotFound {
+            tenant_id: ctx.identity.tenant_id,
+            collection: collection.to_string(),
+        });
+    };
+    if (as_of_ms.is_some() || valid_at_ms.is_some()) && !stored.bitemporal {
+        return Err(bad_req(format!(
+            "collection '{collection}' is not bitemporal; AS OF / valid-time reads require WITH (bitemporal=true)"
+        )));
+    }
+    match &stored.collection_type {
+        CollectionType::KeyValue(_) => Err(bad_req(
+            "PointGetAsOf is not supported on key-value collections",
+        )),
+        CollectionType::Columnar(ColumnarProfile::Timeseries { .. }) => Err(bad_req(
+            "PointGetAsOf not supported on timeseries collections (use SQL SELECT with time range)",
+        )),
+        CollectionType::Columnar(_) => Err(bad_req(
+            "PointGetAsOf not supported on columnar collections (use SQL SELECT with filters)",
+        )),
+        CollectionType::Document(_) => {
+            let pk_bytes = doc_id.as_bytes().to_vec();
+            let surrogate = super::helpers::existing_surrogate(ctx, collection, &pk_bytes).await?;
+            Ok(PhysicalPlan::Document(DocumentOp::PointGet {
+                collection: QualifiedCollection::new(ctx.database_id(), collection),
+                document_id: doc_id,
+                surrogate,
+                pk_bytes,
+                rls_filters: Vec::new(),
+                system_time,
+                valid_at_ms,
+                include_version: false,
+            }))
+        }
+    }
+}
+
+async fn build_point_get_inner(
+    ctx: &DispatchCtx<'_>,
+    fields: &TextFields,
+    collection: &str,
+    include_version: bool,
+) -> crate::Result<PhysicalPlan> {
     let doc_id = require_doc_id(fields)?;
     match collection_type(ctx, collection)? {
-        Some(CollectionType::KeyValue(_)) => Ok(PhysicalPlan::Kv(KvOp::Get {
-            collection: QualifiedCollection::new(ctx.database_id(), collection),
-            key: doc_id.into_bytes(),
-            rls_filters: Vec::new(),
-            surrogate_ceiling: None,
-            system_time: nodedb_types::SystemTimeScope::Current,
-        })),
+        Some(CollectionType::KeyValue(_)) => {
+            if include_version {
+                return Err(bad_req(
+                    "PointGetVersioned is only supported on document collections",
+                ));
+            }
+            Ok(PhysicalPlan::Kv(KvOp::Get {
+                collection: QualifiedCollection::new(ctx.database_id(), collection),
+                key: doc_id.into_bytes(),
+                rls_filters: Vec::new(),
+                surrogate_ceiling: None,
+                system_time: nodedb_types::SystemTimeScope::Current,
+            }))
+        }
         Some(CollectionType::Columnar(ColumnarProfile::Timeseries { .. })) => Err(bad_req(
             "PointGet not supported on timeseries collections (use SQL SELECT with time range)",
         )),
@@ -57,6 +137,11 @@ pub(crate) async fn build_point_get(
             "PointGet not supported on columnar collections (use SQL SELECT with filters)",
         )),
         Some(CollectionType::Document(_)) | None => {
+            if include_version && collection_is_crdt(ctx, collection)? {
+                return Err(bad_req(
+                    "PointGetVersioned is not supported on CRDT collections",
+                ));
+            }
             let pk_bytes = doc_id.as_bytes().to_vec();
             let surrogate = super::helpers::existing_surrogate(ctx, collection, &pk_bytes).await?;
             Ok(PhysicalPlan::Document(DocumentOp::PointGet {
@@ -67,6 +152,7 @@ pub(crate) async fn build_point_get(
                 rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
                 valid_at_ms: None,
+                include_version,
             }))
         }
     }
@@ -77,6 +163,11 @@ pub(crate) async fn build_point_put(
     fields: &TextFields,
     collection: &str,
 ) -> crate::Result<PhysicalPlan> {
+    if fields.expected_version.is_some() {
+        return Err(bad_req(
+            "use OpCode::PointPutIfVersion when specifying expected_version",
+        ));
+    }
     let doc_id = require_doc_id(fields)?;
     let raw_data = fields.data.as_deref().unwrap_or_default();
     let coll_type = collection_type(ctx, collection)?;
@@ -154,6 +245,55 @@ pub(crate) async fn build_point_put(
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
                 valid_time,
+                expected_version: None,
+            }))
+        }
+    }
+}
+
+pub(crate) async fn build_point_put_if_version(
+    ctx: &DispatchCtx<'_>,
+    fields: &TextFields,
+    collection: &str,
+) -> crate::Result<PhysicalPlan> {
+    let expected_version = fields
+        .expected_version
+        .ok_or_else(|| bad_req("missing 'expected_version' field for PointPutIfVersion"))?;
+    let doc_id = require_doc_id(fields)?;
+    let raw_data = fields.data.as_deref().unwrap_or_default();
+    let coll_type = collection_type(ctx, collection)?;
+    let declared_key = declared_primary_key(ctx, collection)?;
+    match coll_type {
+        Some(CollectionType::KeyValue(_)) => Err(bad_req(
+            "PointPutIfVersion is only supported on document collections (use KvCas for KV)",
+        )),
+        Some(CollectionType::Columnar(_)) => Err(bad_req(
+            "PointPutIfVersion is not supported on columnar/timeseries collections",
+        )),
+        Some(CollectionType::Document(_)) | None => {
+            super::generated_gate::refuse_generated_body(ctx, collection, raw_data)?;
+            let valid_time = document_put_valid_time(ctx, collection, fields, raw_data)?;
+            if collection_is_crdt(ctx, collection)? {
+                return Err(bad_req(
+                    "PointPutIfVersion is not supported on CRDT collections",
+                ));
+            }
+            let value = BodyIdentity::of(coll_type.as_ref(), declared_key)
+                .apply(collection, raw_data, &doc_id)?;
+            let pk_bytes = doc_id.as_bytes().to_vec();
+            let surrogate = super::helpers::assign_surrogate(ctx, collection, &pk_bytes).await?;
+            Ok(PhysicalPlan::Document(DocumentOp::PointPut {
+                collection: QualifiedCollection::new(ctx.database_id(), collection),
+                document_id: doc_id,
+                value,
+                surrogate,
+                pk_bytes,
+                returning: None,
+                rls_filters: Vec::new(),
+                resolved_sum_targets: Vec::new(),
+                rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+                valid_time,
+                expected_version: Some(expected_version),
             }))
         }
     }
@@ -245,6 +385,7 @@ fn edge_bearing_key_delete(
         resolved_sum_targets: Vec::new(),
         declared_primary_key,
         system_time: nodedb_types::SystemTimeScope::Current,
+        limit: None,
     }))
 }
 

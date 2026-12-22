@@ -14,6 +14,8 @@ use super::super::auth_key;
 use super::super::auth_user;
 use super::super::blacklist;
 use super::super::emergency_ddl;
+use super::super::emergency_recovery;
+use super::super::emergency_status;
 use super::super::role;
 use super::super::service_account;
 use super::super::system_ddl;
@@ -48,6 +50,8 @@ enum Arm {
     PurgeTenant,
     EmergencyLockdown,
     EmergencyUnlock,
+    EmergencySetRecoveryKey,
+    ShowEmergency,
     BulkBlacklist,
     AlterSystem,
 }
@@ -125,8 +129,14 @@ fn classify(sql: &str, upper: &str) -> Option<Arm> {
     if upper.starts_with("EMERGENCY LOCKDOWN") {
         return Some(Arm::EmergencyLockdown);
     }
+    if words_are(upper, &["EMERGENCY", "SET", "RECOVERY", "KEY"]) {
+        return Some(Arm::EmergencySetRecoveryKey);
+    }
     if upper.starts_with("EMERGENCY UNLOCK") {
         return Some(Arm::EmergencyUnlock);
+    }
+    if words_are(upper, &["SHOW", "EMERGENCY"]) {
+        return Some(Arm::ShowEmergency);
     }
     if upper.starts_with("BLACKLIST AUTH USERS WHERE") {
         return Some(Arm::BulkBlacklist);
@@ -135,6 +145,12 @@ fn classify(sql: &str, upper: &str) -> Option<Arm> {
         return Some(Arm::AlterSystem);
     }
     None
+}
+
+/// Whether `upper` holds exactly the keywords `expected`, whatever whitespace
+/// separates them.
+fn words_are(upper: &str, expected: &[&str]) -> bool {
+    upper.split_whitespace().eq(expected.iter().copied())
 }
 
 fn is_alter_tenant_in_database(sql: &str) -> bool {
@@ -166,11 +182,13 @@ fn read_only_command(arm: Arm) -> Option<&'static str> {
         Arm::PurgeTenant => Some("PURGE TENANT"),
         Arm::EmergencyLockdown => Some("EMERGENCY LOCKDOWN"),
         Arm::EmergencyUnlock => Some("EMERGENCY UNLOCK"),
+        Arm::EmergencySetRecoveryKey => Some("EMERGENCY SET RECOVERY KEY"),
         Arm::AlterSystem => Some("ALTER SYSTEM"),
         Arm::ListApiKeys
         | Arm::ShowApiKeys
         | Arm::ListAuthKeys
         | Arm::ShowAuthUsers
+        | Arm::ShowEmergency
         | Arm::ShowBlacklist => None,
     }
 }
@@ -214,16 +232,49 @@ pub(super) async fn try_string(
         Arm::AlterAuthUser => auth_user::handle_auth_user(state, identity, &parts).await,
         Arm::PurgeAuthUsers => auth_user::purge_auth_users(state, identity, &parts).await,
         Arm::ShowAuthUsers => auth_user::show_auth_users(state, identity, &parts),
-        Arm::Blacklist => blacklist::handle_blacklist(state, identity, &parts),
-        Arm::Unblacklist => blacklist::handle_unblacklist(state, identity, &parts),
+        Arm::Blacklist => blacklist::handle_blacklist(state, identity, &parts).await,
+        Arm::Unblacklist => blacklist::handle_unblacklist(state, identity, &parts).await,
         Arm::ShowBlacklist => blacklist::show_blacklist(state, identity, &parts),
         Arm::CreateTenant => tenant::create_tenant(state, identity, &parts).await,
         Arm::AlterTenant => tenant::alter_tenant(state, identity, database_id, &parts).await,
         Arm::DropTenant => tenant::drop_tenant(state, identity, &parts).await,
         Arm::PurgeTenant => tenant::purge_tenant(state, identity, database_id, &parts).await,
-        Arm::EmergencyLockdown => emergency_ddl::emergency_lockdown(state, identity, &parts),
-        Arm::EmergencyUnlock => emergency_ddl::emergency_unlock(state, identity, &parts),
-        Arm::BulkBlacklist => emergency_ddl::bulk_blacklist(state, identity, &parts),
+        Arm::EmergencyLockdown => {
+            Box::pin(emergency_ddl::emergency_lockdown(state, identity, &parts)).await
+        }
+        Arm::EmergencyUnlock => {
+            Box::pin(emergency_ddl::emergency_unlock(state, identity, &parts)).await
+        }
+        Arm::EmergencySetRecoveryKey => {
+            Box::pin(emergency_recovery::set_recovery_key(state, identity)).await
+        }
+        Arm::ShowEmergency => emergency_status::show_emergency(state, identity),
+        Arm::BulkBlacklist => emergency_ddl::bulk_blacklist(state, identity, &parts).await,
         Arm::AlterSystem => system_ddl::alter_system(state, identity, &parts),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exact_statement_matches_with_any_whitespace() {
+        for sql in ["SHOW  EMERGENCY", "SHOW\tEMERGENCY", " SHOW EMERGENCY "] {
+            assert!(
+                matches!(classify(sql, sql), Some(Arm::ShowEmergency)),
+                "{sql:?}"
+            );
+        }
+        let set = "EMERGENCY  SET RECOVERY\nKEY";
+        assert!(matches!(
+            classify(set, set),
+            Some(Arm::EmergencySetRecoveryKey)
+        ));
+        let longer = "SHOW EMERGENCY NOW";
+        assert!(!matches!(
+            classify(longer, longer),
+            Some(Arm::ShowEmergency)
+        ));
+    }
 }

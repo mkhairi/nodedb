@@ -738,6 +738,7 @@ pub enum CatalogEntry {
         tenant_id: u64,
         name: String,
     },
+
     /// Atomically tear down mirror objects and transition `Failed -> Bootstrapping`.
     /// Refuses at apply when the mirror has already left `MirrorStatus::Failed`.
     RebootstrapMirror {
@@ -754,5 +755,55 @@ pub enum CatalogEntry {
         target_descriptor_version: u64,
         target_hlc: nodedb_types::Hlc,
         deactivated_at_ns: u64,
+    },
+    /// A lockdown that survives a restart. Every node writes the row and
+    /// locks out every request of a user that is not a superuser.
+    PutEmergencyLockdown {
+        reason: String,
+        set_by: String,
+        /// Frozen at propose time, so every replica holds the same instant.
+        set_at_ms: u64,
+    },
+    /// `EMERGENCY UNLOCK` of a persisted lockdown. Removes the row on every node.
+    ClearEmergencyLockdown,
+    /// The recovery key an `EMERGENCY UNLOCK WITH KEY` checks. The entry holds
+    /// the Argon2id hash. The key is never replicated.
+    PutRecoveryKey {
+        hash: String,
+        set_by: String,
+        /// Frozen at propose time, so every replica holds the same instant.
+        set_at_ms: u64,
+    },
+    /// A ban of a user, an address or a range. Every node writes the row,
+    /// installs the entry and, when `kill_sessions` is set, ends the sessions
+    /// the entry refuses.
+    PutBlacklistEntry {
+        /// `"user:{id}"` or `"ip:{addr}"`.
+        key: String,
+        /// `"user"` or `"ip"`.
+        kind: String,
+        reason: String,
+        created_by: String,
+        /// Frozen at propose time, so every replica holds the same instant.
+        created_at: u64,
+        /// Epoch seconds. `0` is permanent.
+        expires_at: u64,
+        kill_sessions: bool,
+    },
+    /// Lifts a ban on every node.
+    DeleteBlacklistEntry {
+        key: String,
+    },
+    /// Removes the recovery key on every node. A successful unlock with the
+    /// key proposes it, so the key works once.
+    ClearRecoveryKey,
+    // ── Push providers (appended to preserve MessagePack discriminants) ──
+    /// Store an encrypted push provider configuration (e.g. FCM).
+    PutPushProvider(Box<crate::event::push::EncryptedFcmProvider>),
+    /// Remove a push provider configuration.
+    DeletePushProvider {
+        database_id: nodedb_types::DatabaseId,
+        tenant_id: u64,
+        provider: String,
     },
 }

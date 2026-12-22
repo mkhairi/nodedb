@@ -180,6 +180,7 @@ impl CoreLoop {
                 // by storage key.
                 declared_primary_key: _,
                 system_time,
+                limit,
             } => self.resolve_bulk_delete(
                 task,
                 ResolveBulkDelete {
@@ -192,6 +193,7 @@ impl CoreLoop {
                     resolved_sum_targets,
                     system_time,
                 },
+                *limit,
             ),
             DocumentOp::Merge { .. }
             | DocumentOp::UpdateFromJoin { .. }
@@ -205,6 +207,7 @@ impl CoreLoop {
             | DocumentOp::BatchInsert { .. }
             | DocumentOp::InsertSelect { .. }
             | DocumentOp::Register { .. }
+            | DocumentOp::RegisterBatch(_)
             | DocumentOp::IndexLookup { .. }
             | DocumentOp::IndexedFetch { .. }
             | DocumentOp::DropIndex { .. }

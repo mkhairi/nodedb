@@ -3,7 +3,10 @@
 //! Native protocol session implementation.
 
 mod auth;
+mod change_stream;
+mod change_stream_encode;
 mod request;
+mod request_auth;
 mod run;
 mod session_chunk;
 mod session_stream;

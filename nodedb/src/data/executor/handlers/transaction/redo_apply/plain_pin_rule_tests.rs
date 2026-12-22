@@ -40,6 +40,7 @@ fn put(surrogate: u32, fields: &[(&str, &str)]) -> DocumentOp {
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         resolved_sum_targets: Vec::new(),
         valid_time: Default::default(),
+        expected_version: None,
     }
 }
 
@@ -69,6 +70,7 @@ fn bulk_delete() -> DocumentOp {
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
         system_time: SystemTimeScope::Current,
+        limit: None,
     }
 }
 

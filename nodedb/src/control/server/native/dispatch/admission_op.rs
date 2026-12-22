@@ -18,7 +18,10 @@ pub(crate) fn admission_operation(op: OpCode) -> &'static str {
     match op {
         // Point reads.
         OpCode::PointGet
+        | OpCode::PointGetVersioned
+        | OpCode::PointGetAsOf
         | OpCode::CrdtRead
+        | OpCode::KvGet
         | OpCode::KvGetTtl
         | OpCode::KvBatchGet
         | OpCode::KvFieldGet
@@ -26,7 +29,10 @@ pub(crate) fn admission_operation(op: OpCode) -> &'static str {
 
         // Point writes.
         OpCode::PointPut
+        | OpCode::PointPutIfVersion
         | OpCode::PointDelete
+        | OpCode::KvPut
+        | OpCode::KvDel
         | OpCode::CrdtApply
         | OpCode::CrdtListInsert
         | OpCode::CrdtListDelete
@@ -108,7 +114,10 @@ pub(crate) fn admission_operation(op: OpCode) -> &'static str {
         | OpCode::Commit
         | OpCode::Rollback
         | OpCode::Explain
-        | OpCode::CopyFrom => "sql",
+        | OpCode::CopyFrom
+        | OpCode::SubscribeChangeStream
+        | OpCode::AckChangeStream
+        | OpCode::UnsubscribeChangeStream => "sql",
 
         // Auth/Ping/Status never reach this call site (handled earlier in
         // `handle_request`). `OpCode` is `#[non_exhaustive]`, so a future

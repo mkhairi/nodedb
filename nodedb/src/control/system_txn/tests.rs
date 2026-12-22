@@ -137,6 +137,7 @@ async fn a_read_runs_and_its_error_fails_the_transaction() {
         rls_filters: Vec::new(),
         system_time: nodedb_types::SystemTimeScope::Current,
         valid_at_ms: None,
+        include_version: false,
     });
 
     let result =
@@ -186,6 +187,7 @@ async fn a_body_plan_carries_only_stageable_forms() {
             options: &[],
             flags: &[],
             balanced_raw: None,
+            if_not_exists: false,
         },
         DatabaseId::DEFAULT,
     )

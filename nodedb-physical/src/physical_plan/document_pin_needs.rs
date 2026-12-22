@@ -129,6 +129,7 @@ pub fn document_pin_needs(op: &DocumentOp) -> DocumentPinNeeds<'_> {
         | DocumentOp::Scan { .. }
         | DocumentOp::RangeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::DropIndex { .. }
@@ -285,6 +286,7 @@ mod tests {
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         };
         assert!(document_pin_needs(&op).is_empty());
     }

@@ -76,6 +76,12 @@ impl CatalogEntry {
             Self::CloneDatabase { .. } => "clone_database",
             Self::PutDatabaseQuota { .. } => "put_database_quota",
             Self::DeleteDatabaseQuota { .. } => "delete_database_quota",
+            Self::PutEmergencyLockdown { .. } => "put_emergency_lockdown",
+            Self::ClearEmergencyLockdown => "clear_emergency_lockdown",
+            Self::PutRecoveryKey { .. } => "put_recovery_key",
+            Self::ClearRecoveryKey => "clear_recovery_key",
+            Self::PutBlacklistEntry { .. } => "put_blacklist_entry",
+            Self::DeleteBlacklistEntry { .. } => "delete_blacklist_entry",
             Self::PutTenantQuota { .. } => "put_tenant_quota",
             Self::DeleteTenantQuota { .. } => "delete_tenant_quota",
             Self::PutScopeQuota(_) => "put_scope_quota",
@@ -114,6 +120,8 @@ impl CatalogEntry {
             Self::DropSpatialRefSys { .. } => "drop_spatial_ref_sys",
             Self::PutCredential(_) => "put_credential",
             Self::DropCredential { .. } => "drop_credential",
+            Self::PutPushProvider(_) => "put_push_provider",
+            Self::DeletePushProvider { .. } => "delete_push_provider",
             Self::RebootstrapMirror { .. } => "rebootstrap_mirror",
             Self::AdoptDeactivationTime { .. } => "adopt_deactivation_time",
         }
@@ -167,6 +175,9 @@ mod tests {
             audience: None,
             tenant_id: 1,
             claim_mapping: vec![],
+            revocation_url: None,
+            revocation_poll_secs: 0,
+            revocation_fail_closed: false,
             created_at_lsn: 0,
         };
         assert_eq!(

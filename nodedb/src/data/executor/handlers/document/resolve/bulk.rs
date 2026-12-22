@@ -126,14 +126,16 @@ impl CoreLoop {
             let ProjectedUpdateRow {
                 key: storage_key,
                 current_bytes,
-                old_doc: _,
+                old_doc,
                 doc,
                 updated_bytes: _,
                 valid,
             } = row;
-            // Decided against the post-update image, exactly as
-            // `execute_bulk_update` decides it — on the same JSON document.
-            rls_write_gate::admit_row(rls_write_check, &doc, tid, collection, &self.crs_context())
+            // Gate both pre-image and post-image, matching `gate_bulk_update_rows`.
+            let crs = self.crs_context();
+            rls_write_gate::admit_row(rls_write_check, &old_doc, tid, collection, &crs)
+                .map_err(ErrorCode::from)?;
+            rls_write_gate::admit_row(rls_write_check, &doc, tid, collection, &crs)
                 .map_err(ErrorCode::from)?;
             let surrogate = storage_key.surrogate();
             // Rendered once here — `ResolvedPut::document_id` is the one `&str`
@@ -179,6 +181,7 @@ impl CoreLoop {
         &self,
         task: &ExecutionTask,
         args: ResolveBulkDelete<'_>,
+        limit: Option<usize>,
     ) -> ResolveResult {
         let ResolveBulkDelete {
             tid,
@@ -192,7 +195,11 @@ impl CoreLoop {
         } = args;
         let ctx = self.doc_resolve_ctx(task, tid, collection);
         let filters = decode_bulk_filters(filter_bytes).map_err(ErrorCode::from)?;
-        let matched = self.resolve_matched_rows(task, &ctx, collection, &filters, system_time)?;
+        let mut matched =
+            self.resolve_matched_rows(task, &ctx, collection, &filters, system_time)?;
+        if let Some(max) = limit {
+            matched.truncate(max);
+        }
 
         let mut mutations = Vec::with_capacity(matched.len());
         let mut rows: Vec<(RowIdentity, Vec<u8>)> = Vec::new();

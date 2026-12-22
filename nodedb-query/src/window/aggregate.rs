@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Aggregate functions used as windows: sum, count, avg, min, max,
-//! first_value, last_value.
+//! first_value, last_value, nth_value.
 //!
 //! Dispatch logic:
 //! - `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` → fast running path
@@ -15,7 +15,7 @@
 use nodedb_crs::CrsContext;
 use nodedb_types::Value;
 
-use super::arg::{ArgValues, arg_at, eval_arg_values};
+use super::arg::{ArgValues, arg_at, eval_arg_values, parse_nth_position};
 use super::extremum::value_replaces;
 use super::frame::{build_peer_groups, evaluate_frame_bounds};
 use super::helpers::set_window_col;
@@ -29,6 +29,12 @@ pub(super) fn apply_aggregate_window(
     spec: &WindowFuncSpec,
     crs: &CrsContext<'_>,
 ) -> Result<(), crate::expr::EvalError> {
+    let nth = if spec.func_name == "nth_value" {
+        parse_nth_position(spec)?
+    } else {
+        None
+    };
+
     // The argument is an expression evaluated per row, not a column name: a
     // zero divisor inside it fails the statement here rather than folding the
     // aggregate to a silently-wrong total.
@@ -42,11 +48,11 @@ pub(super) fn apply_aggregate_window(
         && matches!(spec.frame.end, FrameBound::CurrentRow);
 
     if use_running {
-        running_aggregate(rows, indices, spec, &arg_values, crs)?;
+        running_aggregate(rows, indices, spec, &arg_values, nth, crs)?;
         return Ok(());
     }
 
-    per_row_aggregate(rows, indices, spec, &arg_values, crs)
+    per_row_aggregate(rows, indices, spec, &arg_values, nth, crs)
 }
 
 /// Per-row frame evaluator.
@@ -61,6 +67,7 @@ fn per_row_aggregate(
     indices: &[usize],
     spec: &WindowFuncSpec,
     arg_values: &ArgValues,
+    nth: Option<usize>,
     crs: &CrsContext<'_>,
 ) -> Result<(), crate::expr::EvalError> {
     let len = indices.len();
@@ -86,11 +93,19 @@ fn per_row_aggregate(
         Vec::new()
     };
 
+    let ascending = spec.order_by.first().is_none_or(|k| k.ascending);
     let results: Vec<Value> = (0..len)
         .map(|pos| {
-            let bounds = evaluate_frame_bounds(&spec.frame, pos, len, &order_values, &peer_groups);
+            let bounds = evaluate_frame_bounds(
+                &spec.frame,
+                pos,
+                len,
+                &order_values,
+                &peer_groups,
+                ascending,
+            );
 
-            aggregate_slice(arg_values, spec, len, bounds)
+            aggregate_slice(arg_values, spec, len, bounds, nth)
         })
         .collect::<Result<_, _>>()?;
 
@@ -121,6 +136,7 @@ fn aggregate_slice(
     spec: &WindowFuncSpec,
     partition_len: usize,
     bounds: Option<(usize, usize)>,
+    nth: Option<usize>,
 ) -> Result<Value, crate::expr::EvalError> {
     let Some((start_idx, end_idx)) = bounds.filter(|&(s, e)| s <= e && e < partition_len) else {
         return Ok(if spec.func_name == "count" {
@@ -163,6 +179,11 @@ fn aggregate_slice(
         }
         "first_value" => arg_at(arg_values, start_idx),
         "last_value" => arg_at(arg_values, end_idx),
+        "nth_value" => nth
+            .and_then(|n| start_idx.checked_add(n - 1))
+            .filter(|&idx| idx <= end_idx)
+            .map(|idx| arg_at(arg_values, idx))
+            .unwrap_or(Value::Null),
         _ => Value::Null,
     })
 }
@@ -697,6 +718,98 @@ mod tests {
         assert_eq!(
             results(&tied),
             vec![Value::Integer(40), Value::Integer(40), Value::Integer(20)]
+        );
+    }
+
+    #[test]
+    fn range_desc_same_side_and_null_nan_peers() {
+        let mut desc_rows = vec![
+            ("a".into(), v(json!({"n": 50i64}))),
+            ("b".into(), v(json!({"n": 40i64}))),
+            ("c".into(), v(json!({"n": 30i64}))),
+            ("d".into(), v(json!({"n": 20i64}))),
+            ("e".into(), v(json!({"n": 10i64}))),
+        ];
+        let indices: Vec<usize> = (0..5).collect();
+        let mut desc_spec = make_spec(
+            "sum",
+            "n",
+            range_frame(FrameBound::Preceding(10), FrameBound::Following(10)),
+        );
+        desc_spec.order_by = vec![crate::window::WindowOrderKey::new(
+            SqlExpr::Column("n".into()),
+            false,
+        )];
+        apply_aggregate_window(&mut desc_rows, &indices, &desc_spec, &crs()).unwrap();
+        assert_eq!(
+            results(&desc_rows),
+            vec![
+                Value::Integer(90),
+                Value::Integer(120),
+                Value::Integer(90),
+                Value::Integer(60),
+                Value::Integer(30),
+            ]
+        );
+
+        let mut p_to_p_rows = desc_rows.clone();
+        let mut p_to_p_spec = desc_spec.clone();
+        p_to_p_spec.frame = range_frame(FrameBound::Preceding(20), FrameBound::Preceding(10));
+        apply_aggregate_window(&mut p_to_p_rows, &indices, &p_to_p_spec, &crs()).unwrap();
+        assert_eq!(
+            results(&p_to_p_rows),
+            vec![
+                Value::Null,
+                Value::Integer(50),
+                Value::Integer(90),
+                Value::Integer(70),
+                Value::Integer(50),
+            ]
+        );
+
+        let mut f_to_f_rows = desc_rows.clone();
+        let mut f_to_f_spec = desc_spec.clone();
+        f_to_f_spec.frame = range_frame(FrameBound::Following(10), FrameBound::Following(20));
+        apply_aggregate_window(&mut f_to_f_rows, &indices, &f_to_f_spec, &crs()).unwrap();
+        assert_eq!(
+            results(&f_to_f_rows),
+            vec![
+                Value::Integer(70),
+                Value::Integer(50),
+                Value::Integer(30),
+                Value::Integer(10),
+                Value::Null,
+            ]
+        );
+
+        // NULL and NaN peers stay isolated from finite neighbors under RANGE offsets.
+        let vals = [
+            Value::Float(f64::NAN),
+            Value::Float(f64::NAN),
+            Value::Integer(20),
+            Value::Null,
+            Value::Null,
+        ];
+        let mut rows = keyed(&vals);
+        let mut spec = make_spec(
+            "count",
+            "*",
+            range_frame(FrameBound::Preceding(5), FrameBound::Following(5)),
+        );
+        spec.order_by = vec![crate::window::WindowOrderKey::new(
+            SqlExpr::Column("v".into()),
+            true,
+        )];
+        apply_aggregate_window(&mut rows, &indices, &spec, &crs()).unwrap();
+        assert_eq!(
+            results(&rows),
+            vec![
+                Value::from_u64(2),
+                Value::from_u64(2),
+                Value::from_u64(1),
+                Value::from_u64(2),
+                Value::from_u64(2),
+            ]
         );
     }
 }

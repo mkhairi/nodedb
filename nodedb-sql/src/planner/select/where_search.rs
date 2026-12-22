@@ -15,6 +15,7 @@
 use sqlparser::ast;
 
 use super::entry_ann::parse_ann_options;
+use super::fts_prefix::parse_prefix_fts_query;
 use super::helpers::{
     convert_where_to_filters_with_catalog, extract_column_name, extract_float, extract_float_array,
     extract_func_args, resolve_vector_search_metric,
@@ -271,6 +272,8 @@ fn plan_text_from_where(
                     fuzzy,
                 }
             }
+        } else if let Some(prefix_query) = parse_prefix_fts_query(&query_text, fuzzy) {
+            prefix_query
         } else {
             FtsQuery::Plain {
                 text: query_text,

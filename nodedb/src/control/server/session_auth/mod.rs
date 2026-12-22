@@ -21,7 +21,9 @@ pub mod bearer_jwt;
 pub mod context;
 pub mod guards;
 pub mod identity;
+pub mod lockdown_guard;
 pub mod native;
+pub mod owner_identity;
 pub mod status_guards;
 
 pub use admission::{check_blacklist_and_status, check_request_admission, check_write_admission};
@@ -35,7 +37,9 @@ pub use identity::{
     configured_trust_identity, resolve_certificate_identity, trust_identity,
     verify_api_key_identity,
 };
+pub use lockdown_guard::check_lockdown;
 pub use native::{AUTH_FLOOR, authenticate, enforce_auth_floor};
+pub(crate) use owner_identity::resolve_live_owner_identity;
 pub use status_guards::{
     check_account_status_for_operation, check_api_key_scope_admission,
     check_restricted_collection_access, check_write_status, effective_account_status,

@@ -86,10 +86,13 @@ pub(super) fn parse_sections(
             return Err(EnvelopeError::Truncated);
         }
         let origin_node_id = u64::from_le_bytes(read8(&bytes[cursor..cursor + 8]));
-        let body_len = u32::from_le_bytes(read4(&bytes[cursor + 8..cursor + 12])) as usize;
-        let body_start_inner = cursor + 12;
-        let body_end = body_start_inner + body_len;
-        let crc_end = body_end + 4;
+        let body_len_u64 = u64::from_le_bytes(read8(&bytes[cursor + 8..cursor + 16]));
+        let body_len = usize::try_from(body_len_u64).map_err(|_| EnvelopeError::Truncated)?;
+        let body_start_inner = cursor + 16;
+        let body_end = body_start_inner
+            .checked_add(body_len)
+            .ok_or(EnvelopeError::Truncated)?;
+        let crc_end = body_end.checked_add(4).ok_or(EnvelopeError::Truncated)?;
         if crc_end > trailer_start {
             return Err(EnvelopeError::Truncated);
         }
@@ -160,6 +163,26 @@ mod tests {
         let trailer_start = bytes.len() - TRAILER_LEN;
         let trailer_crc = crc32c::crc32c(&bytes[..trailer_start]);
         bytes[trailer_start..].copy_from_slice(&trailer_crc.to_le_bytes());
+        assert_eq!(
+            parse(&bytes, DEFAULT_MAX_TOTAL_BYTES),
+            Err(EnvelopeError::Truncated)
+        );
+    }
+
+    #[test]
+    fn rejects_u64_body_len_over_u32_max_without_truncation() {
+        let mut w = EnvelopeWriter::new(meta());
+        w.push_section(1, b"alpha".to_vec()).unwrap();
+        let mut bytes = w.finalize();
+
+        let body_len_offset = HEADER_LEN + 8;
+        // Wraps to the real body length (5) if narrowed to u32.
+        let huge_u64 = (u32::MAX as u64) + 1 + 5;
+        bytes[body_len_offset..body_len_offset + 8].copy_from_slice(&huge_u64.to_le_bytes());
+        let trailer_start = bytes.len() - TRAILER_LEN;
+        let trailer_crc = crc32c::crc32c(&bytes[..trailer_start]);
+        bytes[trailer_start..].copy_from_slice(&trailer_crc.to_le_bytes());
+
         assert_eq!(
             parse(&bytes, DEFAULT_MAX_TOTAL_BYTES),
             Err(EnvelopeError::Truncated)
@@ -254,7 +277,7 @@ mod tests {
         let mut w = EnvelopeWriter::new(meta());
         w.push_section(7, b"hello".to_vec()).unwrap();
         let mut bytes = w.finalize();
-        let body_off = HEADER_LEN + 12;
+        let body_off = HEADER_LEN + 16;
         bytes[body_off] ^= 0xFF;
         // Recompute trailer to isolate body-CRC enforcement.
         let trailer_off = bytes.len() - TRAILER_LEN;

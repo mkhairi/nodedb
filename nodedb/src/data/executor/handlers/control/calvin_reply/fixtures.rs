@@ -210,6 +210,7 @@ pub(super) fn columnar_delete(id_filter: Option<&str>) -> PhysicalPlan {
         system_time: nodedb_types::SystemTimeScope::Current,
         returning: returning(&["id", "note"]),
         rls_filters: Vec::new(),
+        limit: None,
     })
 }
 
@@ -244,6 +245,7 @@ pub(super) fn doc_put(id: &str, surrogate: u32, a: &str) -> PhysicalPlan {
         resolved_sum_targets: Vec::new(),
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     })
 }
 

@@ -17,6 +17,7 @@
 //! [`build_flags`], vector-primary resolution in [`build_primary_engine`],
 //! and post-create side effects in [`build_post_create`].
 
+use crate::control::server::shared::ddl::catalog::propose_batch_and_apply_async;
 use nodedb_types::DatabaseId;
 
 use crate::control::propose_outcome::ProposeOutcome;
@@ -39,7 +40,7 @@ use super::build_flags::{
     authorize_dropped_collection_replace, declare_hash_chain_columns, err, resolve_crdt_flag,
     validate_balanced_storage, validate_crdt_signing_storage, validate_name,
 };
-use super::build_post_create::{create_serial_sequences, log_vector_fields};
+use super::build_post_create::{log_vector_fields, serial_sequence_entries};
 use super::build_primary_engine::{resolve_primary_engine, vector_engine_options};
 use crate::control::server::shared::ddl::neutral::column_default::validate_column_defaults;
 use crate::control::server::shared::ddl::neutral::declared_typmod::validate_declared_typmods;
@@ -73,6 +74,10 @@ pub struct CreatedCollection {
     pub outcome: ProposeOutcome,
     /// The collection the entry carries.
     pub collection: StoredCollection,
+    /// `true` when `IF NOT EXISTS` absorbed a concurrent create race; no
+    /// catalog entry was written and callers must not fire a registration
+    /// barrier.
+    pub already_existed: bool,
 }
 
 /// Shared body. Validates the request, builds the
@@ -93,6 +98,7 @@ pub async fn build_and_persist(
         options,
         flags,
         balanced_raw,
+        if_not_exists,
     } = *req;
 
     crate::control::server::shared::ddl::neutral::object_permission::require_create_permission(
@@ -151,6 +157,19 @@ pub async fn build_and_persist(
         ));
     }
 
+    // Arrays and collections bind surrogates in one scope namespace keyed by
+    // name, so a shared name would alias their bindings.
+    if catalog
+        .get_array_in_database(tenant_id, database_id, name)
+        .map_err(|error| DdlError::from_error(&error))?
+        .is_some()
+    {
+        return Err(err(
+            "42P07",
+            format!("relation '{name}' already exists as an array"),
+        ));
+    }
+
     // Check if the object already exists. A catalog-read fault must abort the
     // CREATE — proceeding as if no row exists can build a fresh collection
     // over a soft-deleted incarnation's still-present storage.
@@ -159,6 +178,17 @@ pub async fn build_and_persist(
         .map_err(|error| DdlError::from_error(&error))?;
     let replacing_dropped = match existing {
         Some(ref existing) if existing.is_active => {
+            if if_not_exists {
+                return Ok(CreatedCollection {
+                    results: vec![DdlResult::Status {
+                        command: variant.response_tag.to_string(),
+                        rows_affected: None,
+                    }],
+                    outcome: ProposeOutcome::Buffered,
+                    collection: existing.clone(),
+                    already_existed: true,
+                });
+            }
             return Err(err(
                 "42P07",
                 format!("{} '{name}' already exists", variant.label),
@@ -191,7 +221,7 @@ pub async fn build_and_persist(
 
     // Expand SERIAL / BIGSERIAL first, so every later reader of the column
     // list sees the backing type plus the `nextval` DEFAULT naming the
-    // sequence `create_serial_sequences` materializes below.
+    // sequence `serial_sequence_entries` builds below.
     let (expanded_columns, serial_fields) =
         crate::control::server::shared::ddl::schema_validation::parse_fields_clause_from_pairs(
             name, columns,
@@ -386,11 +416,20 @@ pub async fn build_and_persist(
 
     // The apply of a new incarnation clears the name's storage before the
     // engine registers, on every node, this one included.
-    let entry = crate::control::catalog_entry::CatalogEntry::PutCollection(Box::new(coll.clone()));
-    let outcome = propose_and_apply_async(state, &entry).await?;
+    // The collection and the sequences its defaults read commit together.
+    let mut entries = vec![crate::control::catalog_entry::CatalogEntry::PutCollection(
+        Box::new(coll.clone()),
+    )];
+    entries.extend(serial_sequence_entries(
+        identity,
+        database_id,
+        name,
+        &serial_fields,
+        now,
+    ));
+    let outcome = propose_batch_and_apply_async(state, entries).await?;
 
     log_vector_fields(name, &coll.fields);
-    create_serial_sequences(state, identity, database_id, name, &serial_fields, now).await?;
 
     state.audit_record(
         AuditEvent::AdminAction,
@@ -406,6 +445,7 @@ pub async fn build_and_persist(
         }],
         outcome,
         collection: coll,
+        already_existed: false,
     })
 }
 

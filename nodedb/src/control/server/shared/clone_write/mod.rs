@@ -19,6 +19,7 @@ mod entry;
 mod gate;
 mod kv;
 mod kv_insert;
+mod kv_insert_prune;
 mod policy;
 mod probes;
 mod util;
@@ -28,7 +29,7 @@ mod util;
 // which integration tests call directly) does not weaken the guarantee: the
 // type can still only be constructed by `intercept_and_authorize`.
 pub(in crate::control::server) use entry::{
-    TxnCloneWriteOutcome, maybe_intercept_clone_write_in_txn,
+    TxnCloneWriteOutcome, maybe_intercept_clone_write_in_txn, refuse_clone_target_write,
 };
 pub use gate::{
     ARRAY_DESCRIPTOR_VERSION, CloneCheckedOutcome, CloneCheckedTask, InterceptAndAuthorizeParams,

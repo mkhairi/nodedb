@@ -78,7 +78,7 @@ impl CoreLoop {
                     }
                 };
                 if let Some(body) = current
-                    && let Err(e) = self.stage_admit_write(
+                    && let Err(e) = self.stage_admit_kv_write(
                         rls_write_check,
                         &body,
                         &doc_id,
@@ -91,6 +91,9 @@ impl CoreLoop {
                 }
             }
 
+            if let Err(e) = self.clear_kv_staged_ttl(txn_id, &coll_key, surrogate.0, &doc_id) {
+                return self.response_error(task, e);
+            }
             if let Err(e) =
                 self.txn_overlay_mut(txn_id)
                     .insert_tombstone(coll_key, surrogate.0, &doc_id)

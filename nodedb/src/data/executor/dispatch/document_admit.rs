@@ -116,6 +116,7 @@ pub(in crate::data::executor) fn is_document_write(op: &DocumentOp) -> bool {
         | DocumentOp::Scan { .. }
         | DocumentOp::RangeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::EstimateCount { .. }
@@ -311,6 +312,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         };
 
         assert_eq!(
@@ -354,6 +356,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: Default::default(),
+            limit: None,
         };
         let resolved_delete_only = DocumentOp::ResolvedWrite {
             mutations: vec![DocumentResolvedMutation::Delete {

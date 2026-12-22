@@ -21,6 +21,9 @@ pub enum IntervalParseError {
     /// General parse failure.
     #[error("cannot parse interval: '{0}'")]
     Unparseable(String),
+    /// The interval overflows `u64` milliseconds.
+    #[error("interval overflows u64 milliseconds: '{0}'")]
+    Overflow(String),
 }
 
 /// Detect KV storage mode from uppercased SQL.
@@ -62,7 +65,7 @@ pub fn parse_interval_to_ms(s: &str) -> Result<u64, IntervalParseError> {
     }
 
     // Short-form: "15m", "1h", "30s", "2d"
-    if let Some(ms) = try_parse_short_interval(unquoted) {
+    if let Some(ms) = parse_short_interval_checked(unquoted)? {
         return Ok(ms);
     }
 
@@ -72,41 +75,67 @@ pub fn parse_interval_to_ms(s: &str) -> Result<u64, IntervalParseError> {
     if parts.len() >= 2 && parts.len().is_multiple_of(2) {
         let mut total_ms: u64 = 0;
         for chunk in parts.chunks(2) {
-            let amount: u64 = chunk[0]
-                .parse()
-                .map_err(|_| IntervalParseError::InvalidAmount(chunk[0].to_string()))?;
+            let amount: u64 = chunk[0].parse().map_err(|_| {
+                if is_digits(chunk[0]) {
+                    IntervalParseError::Overflow(unquoted.to_string())
+                } else {
+                    IntervalParseError::InvalidAmount(chunk[0].to_string())
+                }
+            })?;
             let unit = chunk[1].to_lowercase();
             let multiplier = unit_to_ms_multiplier(&unit)
                 .ok_or_else(|| IntervalParseError::UnknownUnit(unit.clone()))?;
-            total_ms += amount * multiplier;
+            let part = amount
+                .checked_mul(multiplier)
+                .ok_or_else(|| IntervalParseError::Overflow(unquoted.to_string()))?;
+            total_ms = total_ms
+                .checked_add(part)
+                .ok_or_else(|| IntervalParseError::Overflow(unquoted.to_string()))?;
         }
         return Ok(total_ms);
     }
 
     // Bare number: treat as milliseconds.
-    if parts.len() == 1
-        && let Ok(ms) = unquoted.parse::<u64>()
-    {
-        return Ok(ms);
+    if parts.len() == 1 && is_digits(unquoted) {
+        return unquoted
+            .parse::<u64>()
+            .map_err(|_| IntervalParseError::Overflow(unquoted.to_string()));
     }
 
     Err(IntervalParseError::Unparseable(unquoted.to_string()))
 }
 
-/// Try to parse a short-form interval like "15m", "1h", "30s", "2d".
-pub fn try_parse_short_interval(s: &str) -> Option<u64> {
+fn parse_short_interval_checked(s: &str) -> Result<Option<u64>, IntervalParseError> {
     let s = s.trim();
     if s.is_empty() {
-        return None;
+        return Ok(None);
     }
     let num_end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     if num_end == 0 || num_end == s.len() {
-        return None;
+        return Ok(None);
     }
-    let amount: u64 = s[..num_end].parse().ok()?;
-    let unit = &s[num_end..].to_lowercase();
-    let multiplier = unit_to_ms_multiplier(unit)?;
-    Some(amount * multiplier)
+    let unit = s[num_end..].to_lowercase();
+    let Some(multiplier) = unit_to_ms_multiplier(&unit) else {
+        return Ok(None);
+    };
+    let amount = s[..num_end]
+        .parse::<u64>()
+        .map_err(|_| IntervalParseError::Overflow(s.to_string()))?;
+    amount
+        .checked_mul(multiplier)
+        .map(Some)
+        .ok_or_else(|| IntervalParseError::Overflow(s.to_string()))
+}
+
+/// Whether `s` is a non-empty run of ASCII digits. Such a text that does not
+/// parse as `u64` is too large, not malformed.
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Try to parse a short-form interval like "15m", "1h", "30s", "2d".
+pub fn try_parse_short_interval(s: &str) -> Option<u64> {
+    parse_short_interval_checked(s).ok().flatten()
 }
 
 /// Map a time unit string to its millisecond multiplier.
@@ -206,6 +235,53 @@ mod tests {
         assert!(parse_interval_to_ms("INTERVAL ''").is_err());
         assert!(parse_interval_to_ms("INTERVAL 'abc'").is_err());
         assert!(parse_interval_to_ms("INTERVAL '15 foobar'").is_err());
+    }
+
+    #[test]
+    fn interval_parsing_overflow() {
+        assert_eq!(try_parse_short_interval("18446744073709551615s"), None);
+        assert_eq!(try_parse_short_interval("1000000000000y"), None);
+        assert!(matches!(
+            parse_interval_to_ms("INTERVAL '1000000000000 years'"),
+            Err(IntervalParseError::Overflow(_))
+        ));
+        assert!(matches!(
+            parse_interval_to_ms("INTERVAL '18446744073709551615s'"),
+            Err(IntervalParseError::Overflow(_))
+        ));
+        assert!(matches!(
+            parse_interval_to_ms("INTERVAL '18446744073709551615 ms 1 ms'"),
+            Err(IntervalParseError::Overflow(_))
+        ));
+    }
+
+    #[test]
+    fn an_amount_too_large_for_u64_overflows_in_every_form() {
+        for text in [
+            "INTERVAL '99999999999999999999s'",
+            "INTERVAL '99999999999999999999 seconds'",
+            "INTERVAL '99999999999999999999'",
+        ] {
+            assert!(
+                matches!(
+                    parse_interval_to_ms(text),
+                    Err(IntervalParseError::Overflow(_))
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_oversized_amount_with_an_unknown_unit_is_not_an_overflow() {
+        assert!(matches!(
+            parse_interval_to_ms("INTERVAL '99999999999999999999x'"),
+            Err(IntervalParseError::Unparseable(_))
+        ));
+        assert!(matches!(
+            parse_interval_to_ms("INTERVAL 'abc seconds'"),
+            Err(IntervalParseError::InvalidAmount(_))
+        ));
     }
 
     #[test]

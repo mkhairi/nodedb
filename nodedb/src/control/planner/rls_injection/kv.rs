@@ -130,7 +130,8 @@ pub(super) fn inject_kv(ctx: &RlsCtx<'_>, op: &mut KvOp) -> crate::Result<()> {
                 KvBatchIntent::Put
                 | KvBatchIntent::Upsert
                 | KvBatchIntent::Insert
-                | KvBatchIntent::InsertIfAbsent,
+                | KvBatchIntent::InsertIfAbsent
+                | KvBatchIntent::UpdateIfPresent,
             rls_filters,
             rls_write_check,
             ..
@@ -592,6 +593,7 @@ mod tests {
                 returning: None,
                 rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
+                limit: None,
             },
         ];
         for op in ops {

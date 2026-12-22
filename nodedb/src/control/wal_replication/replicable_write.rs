@@ -102,6 +102,7 @@ fn record_carries_write_policy(plan: &PhysicalPlan) -> bool {
             | DocumentOp::Scan { .. }
             | DocumentOp::RangeScan { .. }
             | DocumentOp::Register { .. }
+            | DocumentOp::RegisterBatch(_)
             | DocumentOp::IndexLookup { .. }
             | DocumentOp::IndexedFetch { .. }
             | DocumentOp::DropIndex { .. }
@@ -191,6 +192,7 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            limit: None,
         })
     }
 

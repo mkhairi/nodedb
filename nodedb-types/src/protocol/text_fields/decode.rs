@@ -319,6 +319,37 @@ impl<'a> zerompk::FromMessagePack<'a> for TextFields {
                 FID_EDGE_ID => {
                     out.edge_id = Some(reader.read_string()?.into_owned());
                 }
+                FID_REQUEST_AUTH => {
+                    let s = reader.read_string()?;
+                    if s.len() > 4096 {
+                        return Err(zerompk::Error::IoError(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("request_auth exceeds 4096-byte limit ({} bytes)", s.len()),
+                        )));
+                    }
+                    out.request_auth = Some(s.into_owned());
+                }
+                FID_EXPECTED_VERSION => {
+                    out.expected_version = Some(reader.read_u64()?);
+                }
+                FID_AS_OF_MS => {
+                    out.as_of_ms = Some(reader.read_i64()?);
+                }
+                FID_VALID_AT_MS => {
+                    out.valid_at_ms = Some(reader.read_i64()?);
+                }
+                FID_STREAM_NAME => {
+                    out.stream_name = Some(reader.read_string()?.into_owned());
+                }
+                FID_CONSUMER_GROUP => {
+                    out.consumer_group = Some(reader.read_string()?.into_owned());
+                }
+                FID_PARTITION => {
+                    out.partition = Some(reader.read_u32()?);
+                }
+                FID_CREDITS => {
+                    out.credits = Some(reader.read_u32()?);
+                }
                 // A field ID the encoder never writes is a malformed frame.
                 unknown => {
                     return Err(zerompk::Error::UnknownKey(format!(
@@ -625,5 +656,81 @@ mod tests {
         };
         let decoded = roundtrip(&tf);
         assert_eq!(decoded.edge_labels, Some(Vec::new()));
+    }
+
+    #[test]
+    fn request_auth_roundtrip_and_4k_limit() {
+        let token = ["eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1MSJ9", "sig"].join(".");
+        let tf = TextFields {
+            request_auth: Some(token.clone()),
+            ..Default::default()
+        };
+        let decoded = roundtrip(&tf);
+        assert_eq!(decoded.request_auth.as_deref(), Some(token.as_str()));
+
+        // Exactly 4096 bytes succeeds.
+        let at_limit = "a".repeat(4096);
+        let tf_limit = TextFields {
+            request_auth: Some(at_limit.clone()),
+            ..Default::default()
+        };
+        let decoded_limit = roundtrip(&tf_limit);
+        assert_eq!(
+            decoded_limit.request_auth.as_deref(),
+            Some(at_limit.as_str())
+        );
+
+        // 4097 bytes is rejected on decode.
+        let over_limit = "a".repeat(4097);
+        let tf_over = TextFields {
+            request_auth: Some(over_limit),
+            ..Default::default()
+        };
+        let bytes = zerompk::to_msgpack_vec(&tf_over).expect("encode TextFields");
+        let err = zerompk::from_msgpack::<TextFields>(&bytes)
+            .expect_err("request_auth > 4096 bytes must be rejected");
+
+        assert!(
+            matches!(err, zerompk::Error::IoError(_)),
+            "expected IoError, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn expected_version_roundtrips() {
+        let tf = TextFields {
+            expected_version: Some(42),
+            ..Default::default()
+        };
+        let decoded = roundtrip(&tf);
+        assert_eq!(decoded.expected_version, Some(42));
+    }
+
+    #[test]
+    fn as_of_and_valid_at_ms_roundtrip() {
+        let tf = TextFields {
+            as_of_ms: Some(1_700_000_000_000),
+            valid_at_ms: Some(1_700_000_123_456),
+            ..Default::default()
+        };
+        let decoded = roundtrip(&tf);
+        assert_eq!(decoded.as_of_ms, Some(1_700_000_000_000));
+        assert_eq!(decoded.valid_at_ms, Some(1_700_000_123_456));
+    }
+
+    #[test]
+    fn change_stream_fields_roundtrip() {
+        let tf = TextFields {
+            stream_name: Some("orders_stream".into()),
+            consumer_group: Some("billing".into()),
+            partition: Some(7),
+            credits: Some(16),
+            ..Default::default()
+        };
+        let decoded = roundtrip(&tf);
+        assert_eq!(decoded.stream_name.as_deref(), Some("orders_stream"));
+        assert_eq!(decoded.consumer_group.as_deref(), Some("billing"));
+        assert_eq!(decoded.partition, Some(7));
+        assert_eq!(decoded.credits, Some(16));
     }
 }

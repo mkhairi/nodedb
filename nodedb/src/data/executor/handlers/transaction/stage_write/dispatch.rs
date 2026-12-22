@@ -180,8 +180,18 @@ impl CoreLoop {
                 rls_filters,
                 rls_write_check,
                 valid_time,
+                expected_version,
                 ..
             } => {
+                if expected_version.is_some() {
+                    return self.response_error(
+                        task,
+                        ErrorCode::Unsupported {
+                            detail: "PointPutIfVersion is not supported inside an explicit transaction block"
+                                .into(),
+                        },
+                    );
+                }
                 let ctx = StageCtx::new(
                     task,
                     tid,
@@ -382,6 +392,7 @@ impl CoreLoop {
             | DocumentOp::BatchUpsert { .. }
             | DocumentOp::RangeScan { .. }
             | DocumentOp::Register { .. }
+            | DocumentOp::RegisterBatch(_)
             | DocumentOp::IndexLookup { .. }
             | DocumentOp::IndexedFetch { .. }
             | DocumentOp::DropIndex { .. }
@@ -449,6 +460,38 @@ impl CoreLoop {
                 body,
                 identity,
                 strict_schema: schema.as_ref(),
+                identity_column: &self.identity_column(database_id, tid, collection),
+            },
+            tid,
+            collection,
+            &self.crs_context(),
+        )
+    }
+
+    /// Decide one staged KV row body against the compiled RLS write policy.
+    /// KV values are always MessagePack/raw bytes, never Binary Tuple, even when
+    /// the collection has a declared strict schema for its named primary key.
+    pub(in crate::data::executor) fn stage_admit_kv_write(
+        &self,
+        rls_write_check: &nodedb_types::RlsWriteCheck,
+        body: &[u8],
+        identity: &crate::engine::document::store::RowIdentity,
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+    ) -> crate::Result<()> {
+        if matches!(
+            rls_write_check.decision(),
+            nodedb_types::WriteGateDecision::AdmitAll
+        ) {
+            return Ok(());
+        }
+        crate::data::executor::handlers::rls_write_gate::admit_stored_row(
+            rls_write_check,
+            crate::data::executor::handlers::rls_write_gate::GatedRow {
+                body,
+                identity,
+                strict_schema: None,
                 identity_column: &self.identity_column(database_id, tid, collection),
             },
             tid,

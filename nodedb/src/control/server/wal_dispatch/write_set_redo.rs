@@ -118,6 +118,7 @@ fn document_post_apply_collection(op: &DocumentOp) -> Option<String> {
         | DocumentOp::Scan { .. }
         | DocumentOp::RangeScan { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::IndexLookup { .. }
         | DocumentOp::IndexedFetch { .. }
         | DocumentOp::DropIndex { .. }
@@ -585,6 +586,7 @@ mod tests {
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         });
         assert!(plan_post_apply_redo(&plan).is_none());
     }
@@ -672,6 +674,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         });
         let appended = append_group_origin(WalAppendRequest {
             wal: appender(&wal),

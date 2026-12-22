@@ -145,6 +145,8 @@ impl<'a> StatementExecutor<'a> {
             planned,
             lease_scope,
             sum_target_reads,
+            identity,
+            auth,
         } = self.plan_dml_tasks(&ctx, &bound_sql, read_txn).await?;
         // A lease this node lost ends the procedure with a retryable error
         // before the statement stages.
@@ -165,7 +167,10 @@ impl<'a> StatementExecutor<'a> {
                     sql: bound_sql.to_string(),
                 })
             }
-            StatementRoute::Local => self.stage_tasks(tasks, sum_target_reads, lease_scope).await,
+            StatementRoute::Local => {
+                self.stage_tasks(tasks, sum_target_reads, lease_scope, &identity, &auth)
+                    .await
+            }
         }
     }
 
@@ -176,16 +181,25 @@ impl<'a> StatementExecutor<'a> {
         tasks: Vec<nodedb_physical::physical_task::PhysicalTask>,
         reads: Vec<crate::control::server::shared::session::read_set::ReadSetEntry>,
         lease_scope: crate::control::lease::QueryLeaseScope,
+        identity: &crate::control::security::identity::AuthenticatedIdentity,
+        auth: &crate::control::security::auth_context::AuthContext,
     ) -> crate::Result<()> {
         let mut txn = self.txn.lock().await;
         let open = self.open_txn(&mut txn).await?;
         open.record_reads(reads)?;
-        open.stage(SystemTxnStatement {
+        let statement = SystemTxnStatement {
             tasks,
             lease_scope: std::sync::Arc::new(lease_scope),
-        })
-        .await
-        .map_err(crate::Error::from)
+        };
+        // Trigger body writes never refire triggers; stored procedures and
+        // schedules route through the trigger-aware staging path.
+        if self.event_source == crate::event::EventSource::Trigger {
+            open.stage(statement).await.map_err(crate::Error::from)
+        } else {
+            open.stage_with_triggers(statement, identity, auth, self.cascade_depth)
+                .await
+                .map_err(crate::Error::from)
+        }
     }
 
     /// The id of the transaction the next statement stages into: the open
@@ -413,6 +427,7 @@ mod origination_tests {
             options: &[],
             flags: &[],
             balanced_raw: None,
+            if_not_exists: false,
         };
         create_collection(state, &test_identity(), &req, database_id)
             .await

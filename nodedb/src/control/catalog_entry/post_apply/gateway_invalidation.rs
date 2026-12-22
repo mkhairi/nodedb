@@ -51,6 +51,7 @@ use crate::control::state::SharedState;
 /// | PutSpatialRefSys                        | ❌ no       | a new code is one no cached plan resolved: planning it failed |
 /// | DropSpatialRefSys                       | ✅ yes, all | any cached plan can carry the dropped definition, and no version set names a CRS |
 /// | PutCredential / DropCredential          | ❌ no       | a COPY reads the credential row when it runs; no plan carries it |
+/// | PutPushProvider / DeletePushProvider    | ❌ no       | push providers never enter a PhysicalPlan |
 pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &Arc<SharedState>) {
     let Some(inv) = shared.gateway_invalidator.get() else {
         return;
@@ -166,10 +167,30 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
         CatalogEntry::DeleteMaterializedView { .. } => {
             // no-op: same as PutMaterializedView.
         }
-        CatalogEntry::PutStreamingMaterializedView(_)
-        | CatalogEntry::DeleteStreamingMaterializedView { .. } => {
-            // no-op: streaming MV definitions are consumed by the Event Plane
-            // and never alter a PhysicalPlan's shape.
+        CatalogEntry::PutStreamingMaterializedView(def) => {
+            inv.invalidate(
+                &crate::control::gateway::version_set::streaming_mv_version_key(
+                    def.database_id.as_u64(),
+                    def.tenant_id,
+                    &def.name,
+                ),
+                def.created_at.max(1),
+            );
+        }
+        CatalogEntry::DeleteStreamingMaterializedView {
+            database_id,
+            tenant_id,
+            name,
+            ..
+        } => {
+            inv.invalidate(
+                &crate::control::gateway::version_set::streaming_mv_version_key(
+                    *database_id,
+                    *tenant_id,
+                    name,
+                ),
+                0,
+            );
         }
 
         // ── Continuous aggregate: read as a relation through a provider scan ─
@@ -318,6 +339,14 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
             // no-op: quotas gate admission and memory at exec time; they do
             // not change plan shape.
         }
+        CatalogEntry::PutEmergencyLockdown { .. }
+        | CatalogEntry::ClearEmergencyLockdown
+        | CatalogEntry::PutRecoveryKey { .. }
+        | CatalogEntry::ClearRecoveryKey
+        | CatalogEntry::PutBlacklistEntry { .. }
+        | CatalogEntry::DeleteBlacklistEntry { .. } => {
+            // no-op: a lockdown gates admission, not plan shape.
+        }
         CatalogEntry::PutTenantQuota { .. } | CatalogEntry::DeleteTenantQuota { .. } => {
             // no-op: same as the database-scoped quota variants.
         }
@@ -370,6 +399,9 @@ pub(crate) fn invalidate_gateway_cache_for_entry(entry: &CatalogEntry, shared: &
         }
         CatalogEntry::PutCredential(_) | CatalogEntry::DropCredential { .. } => {
             // no-op: a COPY reads the credential row when it runs.
+        }
+        CatalogEntry::PutPushProvider(_) | CatalogEntry::DeletePushProvider { .. } => {
+            // no-op: push providers never enter a query plan.
         }
         CatalogEntry::DropSpatialRefSys { .. } => {
             // A plan resolves a CRS to its definition at planning time, so
@@ -500,6 +532,8 @@ mod tests {
             database_id: 0,
             sql_text_hash: hash_sql(&format!("SELECT * FROM {col}")),
             placeholder_types_hash: 0,
+            rls_policy_version: 0,
+            role_set_hash: 0,
             version_set: GatewayVersionSet::from_pairs(vec![(col.into(), 1)]),
         };
         let plan = Arc::new(PhysicalPlan::Kv(KvOp::Get {

@@ -60,6 +60,16 @@ impl SystemPlanSecurity {
         Self { identity, auth }
     }
 
+    /// Borrow the identity carried by this system security context.
+    pub fn identity(&self) -> &AuthenticatedIdentity {
+        &self.identity
+    }
+
+    /// Borrow the auth context carried by this system security context.
+    pub fn auth(&self) -> &AuthContext {
+        &self.auth
+    }
+
     /// Borrow it as a planning security context over `state`'s policy stores.
     ///
     /// `permission_tree` is `None`: hierarchical ACL filtering narrows a

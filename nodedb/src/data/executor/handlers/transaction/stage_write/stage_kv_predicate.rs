@@ -63,6 +63,7 @@ pub(in crate::data::executor) struct StageKvPredicateDeleteParams<'a> {
     pub rls_write_check: &'a nodedb_types::RlsWriteCheck,
     /// See `StageKvPredicateUpdateParams::system_as_of`.
     pub system_as_of: Option<i64>,
+    pub limit: Option<usize>,
 }
 
 /// One matched row under BASE ∪ OVERLAY: its key, its overlay identity, the
@@ -130,7 +131,7 @@ impl CoreLoop {
             // A rejected row fails the statement rather than being skipped:
             // skipping would under-report `affected` while the rest of the
             // predicate's matches were still rewritten.
-            if let Err(e) = self.stage_admit_write(
+            if let Err(e) = self.stage_admit_kv_write(
                 rls_write_check,
                 &computed.new_value,
                 &row.doc_id,
@@ -147,6 +148,10 @@ impl CoreLoop {
                 &computed.new_value,
                 &row.key,
             ) {
+                return self.response_error(task, e);
+            }
+            if let Err(e) = self.clear_kv_staged_ttl(txn_id, &coll_key, row.surrogate, &row.doc_id)
+            {
                 return self.response_error(task, e);
             }
             let staged_res = match row.wal_surrogate {
@@ -189,6 +194,7 @@ impl CoreLoop {
             filter_bytes,
             rls_write_check,
             system_as_of,
+            limit,
         } = params;
         let did = task.request.database_id;
         let coll_key: (DatabaseId, TenantId, String) =
@@ -197,7 +203,12 @@ impl CoreLoop {
         let matched =
             match self.stage_kv_predicate_rows(task, txn_id, &coll_key, filter_bytes, system_as_of)
             {
-                Ok(rows) => rows,
+                Ok(mut rows) => {
+                    if let Some(max) = limit {
+                        rows.truncate(max);
+                    }
+                    rows
+                }
                 Err(resp) => return resp,
             };
 
@@ -210,7 +221,7 @@ impl CoreLoop {
             nodedb_types::WriteGateDecision::AdmitAll
         ) {
             for row in &matched {
-                if let Err(e) = self.stage_admit_write(
+                if let Err(e) = self.stage_admit_kv_write(
                     rls_write_check,
                     &row.body,
                     &row.doc_id,
@@ -225,6 +236,10 @@ impl CoreLoop {
 
         let deleted = matched.len();
         for row in &matched {
+            if let Err(e) = self.clear_kv_staged_ttl(txn_id, &coll_key, row.surrogate, &row.doc_id)
+            {
+                return self.response_error(task, e);
+            }
             if let Err(e) = self.txn_overlay_mut(txn_id).insert_tombstone(
                 coll_key.clone(),
                 row.surrogate,
@@ -354,7 +369,9 @@ mod tests {
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         });
+
         ExecutionTask::new(Request {
             request_id: RequestId::new(1),
             tenant_id: TenantId::new(1),
@@ -439,6 +456,7 @@ mod tests {
             filter_bytes: &filters_n_gt(2),
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_as_of: None,
+            limit: None,
         });
         assert_eq!(resp.status, Status::Ok);
         assert_eq!(count_field(&resp, "deleted"), 1);
@@ -533,6 +551,7 @@ mod tests {
             filter_bytes: &filters_n_gt(100),
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_as_of: None,
+            limit: None,
         });
         assert_eq!(resp.status, Status::Ok);
         assert_eq!(count_field(&resp, "deleted"), 0);
@@ -586,6 +605,7 @@ mod tests {
             filter_bytes: &filters_n_gt(2),
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_as_of: Some(snapshot),
+            limit: None,
         });
         assert_eq!(resp.status, Status::Ok);
         assert_eq!(
@@ -614,7 +634,95 @@ mod tests {
             filter_bytes: &filters_n_gt(2),
             rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
             system_as_of: None,
+            limit: None,
         });
         assert_eq!(count_field(&resp, "deleted"), 2, "current `a` and `b`");
+    }
+
+    #[test]
+    fn predicate_update_and_delete_clear_prior_staged_ttls_and_respect_rollback() {
+        use crate::data::executor::handlers::transaction::overlay::StagedTtl;
+        use nodedb_physical::physical_plan::{KvOp, UpdateValue};
+        use nodedb_types::QualifiedCollection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+        core.epoch_system_ms = Some(1_000_000);
+        put_base(&mut core, b"a", 10, 10);
+        put_base(&mut core, b"b", 20, 11);
+        let task = make_task();
+        let txn_id = TxnId::new(41);
+        let coll = QualifiedCollection::new(DatabaseId::DEFAULT, "c");
+
+        for k in [b"a".as_slice(), b"b"] {
+            let exp = KvOp::Expire {
+                collection: coll.clone(),
+                key: k.to_vec(),
+                ttl_ms: 50_000,
+                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            };
+            assert_eq!(
+                core.execute_stage_kv(&task, 1, txn_id, &exp).status,
+                Status::Ok
+            );
+        }
+        let sp = core.txn_overlays.get(&txn_id).unwrap().journal_len();
+
+        let updates = vec![(
+            "n".to_string(),
+            UpdateValue::Literal(nodedb_types::json_to_msgpack(&serde_json::json!(15)).unwrap()),
+        )];
+        let upd_resp = core.stage_kv_predicate_update(StageKvPredicateUpdateParams {
+            task: &task,
+            tid: 1,
+            txn_id,
+            collection: "c",
+            filter_bytes: &filters_n_gt(15),
+            updates: &updates,
+            rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            system_as_of: None,
+            declared: &[],
+        });
+        assert_eq!(upd_resp.status, Status::Ok);
+        assert_eq!(count_field(&upd_resp, "affected"), 1);
+
+        let del_resp = core.stage_kv_predicate_delete(StageKvPredicateDeleteParams {
+            task: &task,
+            tid: 1,
+            txn_id,
+            collection: "c",
+            filter_bytes: &filters_n_gt(12),
+            rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            system_as_of: None,
+            limit: None,
+        });
+        assert_eq!(del_resp.status, Status::Ok);
+        assert_eq!(count_field(&del_resp, "deleted"), 1);
+
+        let overlay = core.txn_overlays.get(&txn_id).unwrap();
+        assert_eq!(
+            overlay
+                .get_ttl_by_doc_id(&coll_key(), &kv_row_identity(b"b"))
+                .unwrap(),
+            Some(StagedTtl::Persist)
+        );
+        // `a` did not match `n > 15` and remains `ExpireAt`.
+        assert_eq!(
+            overlay
+                .get_ttl_by_doc_id(&coll_key(), &kv_row_identity(b"a"))
+                .unwrap(),
+            Some(StagedTtl::ExpireAt(1_050_000))
+        );
+
+        // Savepoint rollback restores `b`'s ExpireAt.
+        core.txn_overlay_mut(txn_id).rollback_to(sp).unwrap();
+        assert_eq!(
+            core.txn_overlays
+                .get(&txn_id)
+                .unwrap()
+                .get_ttl_by_doc_id(&coll_key(), &kv_row_identity(b"b"))
+                .unwrap(),
+            Some(StagedTtl::ExpireAt(1_050_000))
+        );
     }
 }

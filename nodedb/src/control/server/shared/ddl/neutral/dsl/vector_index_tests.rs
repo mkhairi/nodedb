@@ -131,3 +131,92 @@ fn column_clause_is_optional() {
     .unwrap();
     assert_eq!(stmt.header.column(), "");
 }
+
+#[test]
+fn strict_collection_vector_column_validation() {
+    use crate::control::security::catalog::StoredCollection;
+    use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+    use nodedb_types::{CollectionType, DatabaseId, DocumentMode, TenantId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let wal = std::sync::Arc::new(
+        crate::wal::WalManager::open_for_testing(&dir.path().join("t.wal")).unwrap(),
+    );
+    let (dispatcher, _) = crate::bridge::dispatch::Dispatcher::new(1, 64);
+    let state = SharedState::new(dispatcher, wal).unwrap();
+    let db = DatabaseId::DEFAULT;
+    let tid = TenantId::new(1);
+
+    let col = |name: &str, column_type: ColumnType| ColumnDef::nullable(name, column_type);
+
+    // Single vector column collection
+    let mut single = StoredCollection::stamped_for_test(tid.as_u64(), "single_vec", "admin");
+    single.database_id = db;
+    single.collection_type = CollectionType::Document(DocumentMode::Strict(
+        StrictSchema::new(vec![
+            col("id", ColumnType::String),
+            col("emb", ColumnType::Vector(4)),
+        ])
+        .unwrap(),
+    ));
+    state
+        .credentials
+        .catalog()
+        .put_collection(db, &single)
+        .unwrap();
+
+    // Missing column
+    let err = validate_strict_vector_column(&state, db, tid, "single_vec", "nope", 4).unwrap_err();
+    assert!(err.message.contains("does not exist"));
+
+    // Non-vector column
+    let err = validate_strict_vector_column(&state, db, tid, "single_vec", "id", 4).unwrap_err();
+    assert!(err.message.contains("not a VECTOR column"));
+
+    // Dimension mismatch on named column
+    let err = validate_strict_vector_column(&state, db, tid, "single_vec", "emb", 8).unwrap_err();
+    assert!(err.message.contains("dimension mismatch"));
+
+    // Dimension mismatch on omitted column
+    let err = validate_strict_vector_column(&state, db, tid, "single_vec", "", 8).unwrap_err();
+    assert!(err.message.contains("dimension mismatch"));
+
+    // Valid named vector column
+    assert_eq!(
+        validate_strict_vector_column(&state, db, tid, "single_vec", "emb", 4).unwrap(),
+        None
+    );
+
+    // Valid omitted column resolves to the single VECTOR column's name
+    assert_eq!(
+        validate_strict_vector_column(&state, db, tid, "single_vec", "", 4).unwrap(),
+        Some("emb".to_string())
+    );
+
+    // Multi-vector column collection
+    let mut multi = StoredCollection::stamped_for_test(tid.as_u64(), "multi_vec", "admin");
+    multi.database_id = db;
+    multi.collection_type = CollectionType::Document(DocumentMode::Strict(
+        StrictSchema::new(vec![
+            col("id", ColumnType::String),
+            col("text_emb", ColumnType::Vector(4)),
+            col("clip_emb", ColumnType::Vector(8)),
+        ])
+        .unwrap(),
+    ));
+    state
+        .credentials
+        .catalog()
+        .put_collection(db, &multi)
+        .unwrap();
+
+    // Omitted column on multi-vector collection -> ambiguous error
+    let err = validate_strict_vector_column(&state, db, tid, "multi_vec", "", 4).unwrap_err();
+    assert!(err.message.contains("multiple VECTOR columns"));
+
+    // Valid named column on multi-vector collection
+    assert_eq!(
+        validate_strict_vector_column(&state, db, tid, "multi_vec", "clip_emb", 8).unwrap(),
+        None
+    );
+}

@@ -243,7 +243,7 @@ pub(super) fn apply_document(ctx: &PermCtx<'_>, op: &mut DocumentOp) -> crate::R
         }
 
         // No-op: DDL describes the collection, authorized separately.
-        DocumentOp::Register { .. }
+        DocumentOp::Register { .. } | DocumentOp::RegisterBatch(_)
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. } => Ok(()),
     }
@@ -285,6 +285,7 @@ mod tests {
             rls_filters: Vec::new(),
             system_time: Default::default(),
             valid_at_ms: None,
+            include_version: false,
         });
         assert!(apply(&mut plan, &cache).is_ok());
         match &plan {
@@ -314,6 +315,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            limit: None,
         });
         assert!(apply(&mut plan, &cache).is_ok());
         match &plan {
@@ -406,7 +408,9 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
             resolved_sum_targets: Vec::new(),
             valid_time: Default::default(),
+            expected_version: None,
         });
+
         assert!(apply(&mut put, &cache).is_ok());
         match &put {
             PhysicalPlan::Document(DocumentOp::PointPut {

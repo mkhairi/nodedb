@@ -118,9 +118,7 @@ impl CoreLoop {
         } = batch;
 
         if self.kv_engine.is_over_budget() {
-            return Err(ErrorCode::Internal {
-                detail: "KV memory budget exceeded, retry later".into(),
-            });
+            return Err(crate::data::executor::handlers::kv::over_budget_refusal());
         }
 
         let now_ms = self.kv_ttl_now_ms(task);
@@ -169,7 +167,10 @@ impl CoreLoop {
                     "inserted",
                     rows.iter().filter(|row| !row.updated()).count(),
                 )?,
-                KvBatchIntent::Upsert | KvBatchIntent::Insert | KvBatchIntent::InsertIfAbsent => {
+                KvBatchIntent::Upsert
+                | KvBatchIntent::Insert
+                | KvBatchIntent::InsertIfAbsent
+                | KvBatchIntent::UpdateIfPresent => {
                     response_codec::encode_affected(rows.len() as u64)
                 }
             },

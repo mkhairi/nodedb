@@ -476,6 +476,7 @@ mod tests {
                     resolved_sum_targets: Vec::new(),
                     rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                     valid_time: Default::default(),
+                    expected_version: None,
                 }),
                 PhysicalPlan::Document(DocumentOp::PointDelete {
                     collection: QualifiedCollection::new(DatabaseId::DEFAULT, "users"),
@@ -543,6 +544,7 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            limit: None,
         });
         let meta = extract_write_metadata(&plan, TenantId::new(1));
         assert_eq!(

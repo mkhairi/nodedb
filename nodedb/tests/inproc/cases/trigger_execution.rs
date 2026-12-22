@@ -141,7 +141,9 @@ fn classify_point_put_as_insert() {
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     });
+
     let info = classify_dml_write(&plan).unwrap();
     assert_eq!(info.collection, "orders");
     assert_eq!(info.document_id.as_deref(), Some("doc-1"));
@@ -217,6 +219,7 @@ fn classify_bulk_delete() {
         resolved_sum_targets: Vec::new(),
         declared_primary_key: None,
         system_time: nodedb_types::SystemTimeScope::Current,
+        limit: None,
     });
     let info = classify_dml_write(&plan).unwrap();
     assert_eq!(info.collection, "logs");
@@ -697,7 +700,9 @@ fn classify_point_put_deserializes_json_value() {
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     });
+
     let info = classify_dml_write(&plan).unwrap();
     let fields = info.new_fields.unwrap();
     assert_eq!(
@@ -730,7 +735,9 @@ fn classify_point_put_deserializes_msgpack_value() {
         resolved_sum_targets: Vec::new(),
         rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
         valid_time: Default::default(),
+        expected_version: None,
     });
+
     let info = classify_dml_write(&plan).unwrap();
     let fields = info.new_fields.unwrap();
     assert_eq!(

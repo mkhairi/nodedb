@@ -35,6 +35,12 @@ impl NativeConnection {
         Ok(())
     }
 
+    /// Re-authenticate an existing connection in place with a rotated bearer
+    /// token for the same principal and database scope.
+    pub async fn reauth(&mut self, method: AuthMethod, database: Option<&str>) -> NodeDbResult<()> {
+        self.authenticate(method, database).await
+    }
+
     /// Send a ping and await the pong.
     pub async fn ping(&mut self) -> NodeDbResult<()> {
         let resp = self.send(OpCode::Ping, TextFields::default()).await?;
@@ -70,6 +76,18 @@ impl NativeConnection {
         sql: &str,
         params: &[nodedb_types::Value],
     ) -> NodeDbResult<QueryResult> {
+        self.execute_sql_with_params_and_auth(sql, params, None)
+            .await
+    }
+
+    /// Execute a SQL query with bound parameters and optional per-request
+    /// authentication token (`FID_REQUEST_AUTH = 99`).
+    pub async fn execute_sql_with_params_and_auth(
+        &mut self,
+        sql: &str,
+        params: &[nodedb_types::Value],
+        request_auth: Option<&str>,
+    ) -> NodeDbResult<QueryResult> {
         let sql_params = if params.is_empty() {
             None
         } else {
@@ -81,6 +99,7 @@ impl NativeConnection {
                 TextFields {
                     sql: Some(sql.to_string()),
                     sql_params,
+                    request_auth: request_auth.map(str::to_string),
                     ..Default::default()
                 },
             )
@@ -104,19 +123,61 @@ impl NativeConnection {
 
     /// Begin a transaction.
     pub async fn begin(&mut self) -> NodeDbResult<()> {
-        let resp = self.send(OpCode::Begin, TextFields::default()).await?;
+        self.begin_with_auth(None).await
+    }
+
+    /// Begin a transaction with an optional per-request authentication token
+    /// (`FID_REQUEST_AUTH = 99`).
+    pub async fn begin_with_auth(&mut self, request_auth: Option<&str>) -> NodeDbResult<()> {
+        let resp = self
+            .send(
+                OpCode::Begin,
+                TextFields {
+                    request_auth: request_auth.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+            .await?;
         check_error(&resp)
     }
 
     /// Commit the current transaction.
     pub async fn commit(&mut self) -> NodeDbResult<()> {
-        let resp = self.send(OpCode::Commit, TextFields::default()).await?;
+        self.commit_with_auth(None).await
+    }
+
+    /// Commit the current transaction with an optional per-request
+    /// authentication token (`FID_REQUEST_AUTH = 99`).
+    pub async fn commit_with_auth(&mut self, request_auth: Option<&str>) -> NodeDbResult<()> {
+        let resp = self
+            .send(
+                OpCode::Commit,
+                TextFields {
+                    request_auth: request_auth.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+            .await?;
         check_error(&resp)
     }
 
     /// Rollback the current transaction.
     pub async fn rollback(&mut self) -> NodeDbResult<()> {
-        let resp = self.send(OpCode::Rollback, TextFields::default()).await?;
+        self.rollback_with_auth(None).await
+    }
+
+    /// Rollback the current transaction with an optional per-request
+    /// authentication token (`FID_REQUEST_AUTH = 99`).
+    pub async fn rollback_with_auth(&mut self, request_auth: Option<&str>) -> NodeDbResult<()> {
+        let resp = self
+            .send(
+                OpCode::Rollback,
+                TextFields {
+                    request_auth: request_auth.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+            .await?;
         check_error(&resp)
     }
 

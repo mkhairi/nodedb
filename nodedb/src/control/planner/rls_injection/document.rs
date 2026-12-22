@@ -184,6 +184,7 @@ pub(super) fn inject_document(ctx: &RlsCtx<'_>, op: &mut DocumentOp) -> crate::R
         // No-op: DDL writes no user row; authorized by the permission check
         // that precedes this pass.
         DocumentOp::Register { .. }
+        | DocumentOp::RegisterBatch(_)
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. } => Ok(()),
 
@@ -383,6 +384,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             resolved_sum_targets: Vec::new(),
             valid_time: Default::default(),
+            expected_version: None,
         });
         inject(&mut plan, &store).expect("compile authenticated policy");
         assert!(
@@ -474,6 +476,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            limit: None,
         });
         assert!(inject(&mut plan, &store).is_ok());
         assert!(write_check(&plan).has_predicate());

@@ -18,8 +18,8 @@ use nodedb_physical::physical_task::PhysicalTask;
 
 use crate::bridge::envelope::{PhysicalPlan, Response};
 use crate::control::planner::calvin::{
-    DispatchClass, classify_dispatch, dispatch_authorized_dependent_edge_recon, is_edge_recon_plan,
-    plan_needs_implicit_edge_recon, read_vshards_of,
+    DispatchClass, classify_dispatch, dispatch_authorized_dependent_edge_recon,
+    edge_recon_database, plan_needs_implicit_edge_recon, read_vshards_of,
 };
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::authorization::AuthorizedTaskSet;
@@ -36,6 +36,8 @@ pub(crate) struct CalvinApplied {
     pub(crate) plans: Vec<PhysicalPlan>,
     /// The database the statement's writes ran in.
     pub(crate) database_id: DatabaseId,
+    /// True when dependent recon short-circuited with `DependentOutcome::NoOp`.
+    pub(crate) no_op: bool,
 }
 
 /// What the gate did with a statement.
@@ -104,11 +106,7 @@ pub(crate) async fn try_settled_recon(
     ) {
         return Ok(EdgeRecon::NotFired(tasks, authorized));
     }
-    let Some(database_id) = tasks
-        .iter()
-        .find(|task| is_edge_recon_plan(&task.plan))
-        .map(|task| task.database_id)
-    else {
+    let Some(database_id) = edge_recon_database(state, &tasks, identity.tenant_id)? else {
         return Ok(EdgeRecon::NotFired(tasks, authorized));
     };
     run_recon(state, identity, tasks, authorized, database_id, reads).await
@@ -134,11 +132,7 @@ pub(crate) async fn try_multi_shard_predicate_recon(
     if super::several_writes::writes_unmaterialized_clone(state, &tasks) {
         return Ok(EdgeRecon::NotFired(tasks, authorized));
     }
-    let Some(database_id) = tasks
-        .iter()
-        .find(|task| is_edge_recon_plan(&task.plan))
-        .map(|task| task.database_id)
-    else {
+    let Some(database_id) = edge_recon_database(state, &tasks, identity.tenant_id)? else {
         return Ok(EdgeRecon::NotFired(tasks, authorized));
     };
     run_recon(state, identity, tasks, authorized, database_id, reads).await
@@ -165,9 +159,11 @@ async fn run_recon(
         reads,
     )
     .await?;
+    let no_op = recon.tasks_dispatched == 0 && recon.apply_result.is_none();
     Ok(EdgeRecon::Applied(CalvinApplied {
         apply_result: recon.apply_result,
         plans,
         database_id,
+        no_op,
     }))
 }

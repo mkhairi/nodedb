@@ -13,64 +13,111 @@
 //! On `ROLLBACK`, the buffer is cleared without proposing.
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::security::catalog::StoredCollection;
 
 use super::audit_context::AuditCtx;
 use super::ddl_effect::DeferredDdlEffect;
 
-/// One buffered DDL statement: the unstamped `CatalogEntry`
-/// plus the optional audit context captured from
-/// [`super::audit_context::current()`] at buffer time. The audit
-/// context is stamped at *statement* time, not at COMMIT time, so
-/// each sub-entry's audit record correctly names the DDL that
-/// produced it (not only the COMMIT).
+type CollectionKey = (u64, u64, String);
+
+fn collection_key(
+    database_id: nodedb_types::DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) -> CollectionKey {
+    (database_id.as_u64(), tenant_id, name.to_string())
+}
+
+/// One buffered DDL statement plus statement-time audit context and deferred
+/// COMMIT-time engine effects.
 #[derive(Debug, Clone)]
 pub struct BufferedDdl {
     pub entry: CatalogEntry,
     pub audit: Option<AuditCtx>,
-    /// Engine side effects the statement that buffered this entry owes at
-    /// COMMIT, in statement order.
     pub effects: Vec<DeferredDdlEffect>,
 }
 
 /// Unstamped DDL entries buffered during a transaction.
 pub type DdlBuffer = Vec<BufferedDdl>;
 
-/// Run `f` against this connection's DDL buffer slot, or return `default`
-/// when the caller runs outside any connection scope (Event Plane system
-/// transactions, bootstrap, background DDL).
 fn with_slot<T>(default: T, f: impl FnOnce(&RefCell<Option<DdlBuffer>>) -> T) -> T {
     super::conn_scope::with_scope(default, |scope| f(&scope.ddl_buffer))
 }
 
-/// Activate the DDL buffer for the current connection. Any subsequent call to
-/// `try_buffer` will push into this buffer instead of returning `false`.
+fn with_slots<T>(
+    default: T,
+    f: impl FnOnce(
+        &RefCell<Option<DdlBuffer>>,
+        &RefCell<HashMap<CollectionKey, StoredCollection>>,
+        &RefCell<HashSet<CollectionKey>>,
+    ) -> T,
+) -> T {
+    super::conn_scope::with_scope(default, |scope| {
+        f(
+            &scope.ddl_buffer,
+            &scope.pending_local_registrations,
+            &scope.flushed_local_registrations,
+        )
+    })
+}
+
+/// Activate the DDL buffer for the current connection.
 pub fn activate() {
-    with_slot((), |b| {
+    with_slots((), |b, pending, flushed| {
         let mut guard = b.borrow_mut();
         if guard.is_none() {
             *guard = Some(Vec::new());
+            pending.borrow_mut().clear();
+            flushed.borrow_mut().clear();
         }
     });
 }
 
-/// Try to buffer an unstamped DDL entry. Returns `true` if the buffer is
-/// active and the entry was pushed. Returns `false` if no buffer is active
-/// (caller must prepare and propose normally).
+/// Buffer an unstamped DDL entry, returning `false` when no buffer is active.
+/// Keeps any pending local registration overlay up to date with the latest
+/// `StoredCollection` (or removes it on deactivate/purge).
 pub fn try_buffer(entry: CatalogEntry) -> bool {
-    with_slot(false, |b| {
+    with_slots(false, |b, pending, _flushed| {
         let mut guard = b.borrow_mut();
-        if let Some(buf) = guard.as_mut() {
-            buf.push(BufferedDdl {
-                entry,
-                audit: super::audit_context::current(),
-                effects: Vec::new(),
-            });
-            true
-        } else {
-            false
+        let Some(buf) = guard.as_mut() else {
+            return false;
+        };
+        let mut pending = pending.borrow_mut();
+        if !pending.is_empty() {
+            match &entry {
+                CatalogEntry::PutCollection(stored)
+                | CatalogEntry::PutCollectionIfAbsent(stored) => {
+                    let key = collection_key(stored.database_id, stored.tenant_id, &stored.name);
+                    if let Some(slot) = pending.get_mut(&key) {
+                        *slot = (**stored).clone();
+                    }
+                }
+                CatalogEntry::DeactivateCollection {
+                    database_id,
+                    tenant_id,
+                    name,
+                    ..
+                }
+                | CatalogEntry::PurgeCollection {
+                    database_id,
+                    tenant_id,
+                    name,
+                    ..
+                } => {
+                    pending.remove(&(*database_id, *tenant_id, name.clone()));
+                }
+                _ => {}
+            }
         }
+        buf.push(BufferedDdl {
+            entry,
+            audit: super::audit_context::current(),
+            effects: Vec::new(),
+        });
+        true
     })
 }
 
@@ -168,20 +215,115 @@ pub fn buffered_clone_suppressions(target_collection_key: &str) -> CloneSuppress
     .unwrap_or_default()
 }
 
-/// Take the accumulated buffer contents and deactivate. Returns
-/// `None` if the buffer was never activated.
+/// Take the accumulated buffer contents and deactivate.
 pub fn take() -> Option<DdlBuffer> {
-    let taken = with_slot(None, |b| b.borrow_mut().take());
+    let taken = with_slots(None, |b, pending, flushed| {
+        pending.borrow_mut().clear();
+        flushed.borrow_mut().clear();
+        b.borrow_mut().take()
+    });
     super::ephemeral_sequence::clear();
     taken
 }
 
 /// Deactivate and discard the buffer without returning its contents.
 pub fn discard() {
-    with_slot((), |b| {
+    with_slots((), |b, pending, flushed| {
+        pending.borrow_mut().clear();
+        flushed.borrow_mut().clear();
         let _ = b.borrow_mut().take();
     });
     super::ephemeral_sequence::clear();
+}
+
+/// Record `stored` as awaiting lazy local Data Plane registration before the
+/// next same-txn Data Plane op. Returns `false` if no buffer is active.
+pub fn mark_needs_local_registration(stored: &StoredCollection) -> bool {
+    with_slots(false, |b, pending, flushed| {
+        if b.borrow().is_none() {
+            return false;
+        }
+        let key = collection_key(stored.database_id, stored.tenant_id, &stored.name);
+        flushed.borrow_mut().remove(&key);
+        pending.borrow_mut().insert(key, stored.clone());
+        true
+    })
+}
+
+/// True when at least one buffered collection awaits local registration.
+pub fn has_pending_local_registrations() -> bool {
+    with_slots(false, |_b, pending, _flushed| !pending.borrow().is_empty())
+}
+
+/// True when `(database_id, tenant_id, name)` was created in this open
+/// transaction and has not yet been flushed to local Data Plane cores.
+pub fn is_unregistered_buffered_collection(
+    database_id: nodedb_types::DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) -> bool {
+    with_slots(false, |_b, pending, _flushed| {
+        let pending = pending.borrow();
+        !pending.is_empty() && pending.contains_key(&collection_key(database_id, tenant_id, name))
+    })
+}
+
+/// Drain pending local registrations in deterministic `(db_id, tid, name)` order.
+pub fn take_pending_local_registrations() -> Vec<StoredCollection> {
+    with_slots(Vec::new(), |_b, pending, flushed| {
+        let drained = std::mem::take(&mut *pending.borrow_mut());
+        if drained.is_empty() {
+            return Vec::new();
+        }
+        let mut flushed = flushed.borrow_mut();
+        for key in drained.keys() {
+            flushed.insert(key.clone());
+        }
+        let mut entries: Vec<(CollectionKey, StoredCollection)> = drained.into_iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.into_iter().map(|(_, stored)| stored).collect()
+    })
+}
+
+/// Lazily register any buffered uncommitted collections on local Data Plane
+/// cores in a single deterministic `RegisterBatch` per `(database_id, tenant_id)`.
+pub async fn flush_pending_local_registrations(
+    state: &crate::control::state::SharedState,
+) -> crate::Result<()> {
+    let pending = take_pending_local_registrations();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut by_scope: BTreeMap<
+        (u64, u64),
+        Vec<nodedb_physical::physical_plan::DocumentRegisterSpec>,
+    > = BTreeMap::new();
+    for stored in &pending {
+        let spec = crate::control::server::shared::ddl::neutral::collection::register::build_register_spec_from_stored(
+            state, stored,
+        )?;
+        by_scope
+            .entry((stored.database_id.as_u64(), stored.tenant_id))
+            .or_default()
+            .push(spec);
+    }
+    for ((db_id, tid), specs) in by_scope {
+        if specs.is_empty() {
+            continue;
+        }
+        let plan = nodedb_physical::physical_plan::PhysicalPlan::Document(
+            nodedb_physical::physical_plan::DocumentOp::RegisterBatch(specs),
+        );
+        crate::control::server::broadcast::broadcast_register_to_all_cores(
+            state,
+            nodedb_types::TenantId::new(tid),
+            nodedb_types::DatabaseId::new(db_id),
+            plan,
+            nodedb_types::TraceId::ZERO,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Returns `true` if a DDL buffer is currently active on this connection.
@@ -189,19 +331,50 @@ pub fn is_active() -> bool {
     with_slot(false, |b| b.borrow().is_some())
 }
 
-/// Number of DDL statements buffered in this connection's active
-/// transaction. Returns 0 if no buffer is active.
+/// Number of DDL statements buffered in this connection's active transaction.
 pub fn buffer_len() -> usize {
     with_slot(0, |b| b.borrow().as_ref().map(|v| v.len()).unwrap_or(0))
 }
 
-/// Truncate the active buffer to `len` entries, discarding everything
-/// buffered after that point. No-op if no buffer is active.
+/// Truncate the active buffer to `len` entries and unconditionally rebuild
+/// pending local registrations from the surviving prefix, skipping keys that
+/// have already been flushed in this transaction.
 pub fn truncate(len: usize) {
-    with_slot((), |b| {
-        if let Some(buf) = b.borrow_mut().as_mut() {
-            buf.truncate(len);
+    with_slots((), |b, pending, flushed| {
+        let mut guard = b.borrow_mut();
+        let Some(buf) = guard.as_mut() else {
+            return;
+        };
+        buf.truncate(len);
+        let flushed = flushed.borrow();
+        let mut rebuilt = HashMap::new();
+        for item in buf.iter() {
+            match &item.entry {
+                CatalogEntry::PutCollection(stored)
+                | CatalogEntry::PutCollectionIfAbsent(stored) => {
+                    let key = collection_key(stored.database_id, stored.tenant_id, &stored.name);
+                    if !flushed.contains(&key) {
+                        rebuilt.insert(key, (**stored).clone());
+                    }
+                }
+                CatalogEntry::DeactivateCollection {
+                    database_id,
+                    tenant_id,
+                    name,
+                    ..
+                }
+                | CatalogEntry::PurgeCollection {
+                    database_id,
+                    tenant_id,
+                    name,
+                    ..
+                } => {
+                    rebuilt.remove(&(*database_id, *tenant_id, name.clone()));
+                }
+                _ => {}
+            }
         }
+        *pending.borrow_mut() = rebuilt;
     });
     super::ephemeral_sequence::clear();
 }

@@ -86,6 +86,11 @@ pub(super) fn build_router(state: AppState) -> Router {
     let mut json_routes = Router::new()
         .route("/v1/query", post(routes::query::query))
         .route("/v1/status", get(routes::status::status))
+        // Break-glass: takes no identity, gated by its own key file.
+        .route(
+            "/v1/emergency/unlock",
+            post(routes::emergency::break_glass_unlock),
+        )
         .route("/v1/cluster/status", get(routes::cluster::cluster_status))
         .route(
             "/v1/cluster/debug/raft/{group_id}",
@@ -127,6 +132,29 @@ pub(super) fn build_router(state: AppState) -> Router {
                 routes::wasm_upload::MAX_WASM_MODULE_BYTES,
             )),
         )
+        .route(
+            "/v1/push/devices",
+            post(routes::push::register_device).layer(DefaultBodyLimit::max(
+                routes::push::REGISTER_DEVICE_MAX_BYTES,
+            )),
+        )
+        .route(
+            "/v1/push/devices/{device_id}",
+            axum::routing::delete(routes::push::delete_device),
+        )
+        .route(
+            "/v1/admin/push/fcm",
+            get(routes::push::get_fcm_provider)
+                .put(routes::push::put_fcm_provider)
+                .delete(routes::push::delete_fcm_provider)
+                .layer(DefaultBodyLimit::max(routes::push::PUT_PROVIDER_MAX_BYTES)),
+        )
+        .route(
+            "/v1/admin/push/test",
+            post(routes::push::test_push)
+                .layer(DefaultBodyLimit::max(routes::push::TEST_PUSH_MAX_BYTES)),
+        )
+        .route("/v1/admin/push/dlq/replay", post(routes::push::replay_dlq))
         .route("/v1/cdc/{collection}/poll", get(routes::cdc::poll_changes))
         .route(
             "/v1/streams/{stream}/poll",

@@ -19,20 +19,24 @@ pub struct GovernorConfig {
 impl GovernorConfig {
     /// Validate that the sum of engine limits does not exceed the global ceiling.
     pub fn validate(&self) -> Result<()> {
-        let total = self.engine_limits.total();
-        if total > self.global_ceiling {
-            return Err(MemError::GlobalCeilingExceeded {
+        match self.engine_limits.checked_total() {
+            Some(total) if total <= self.global_ceiling => Ok(()),
+            Some(total) => Err(MemError::GlobalCeilingExceeded {
                 allocated: total,
                 ceiling: self.global_ceiling,
                 requested: 0,
-            });
+            }),
+            None => Err(MemError::EngineLimitsOverflow {
+                ceiling: self.global_ceiling,
+            }),
         }
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::engine::EngineId;
     use crate::governor::core::MemoryGovernor;
     use crate::governor::test_support::test_config;
 
@@ -41,5 +45,30 @@ mod tests {
         let mut config = test_config();
         config.global_ceiling = 100;
         assert!(MemoryGovernor::new(config).is_err());
+    }
+
+    #[test]
+    fn overflowing_engine_limits_rejected() {
+        let uniform_cfg = GovernorConfig {
+            global_ceiling: 100,
+            engine_limits: EngineLimits::uniform(usize::MAX / 2),
+        };
+        assert!(matches!(
+            MemoryGovernor::new(uniform_cfg),
+            Err(MemError::EngineLimitsOverflow { ceiling: 100 })
+        ));
+
+        let max_ceiling_cfg = GovernorConfig {
+            global_ceiling: usize::MAX,
+            engine_limits: EngineLimits::zeroed()
+                .with(EngineId::Vector, usize::MAX)
+                .with(EngineId::Kv, 1),
+        };
+        assert!(matches!(
+            MemoryGovernor::new(max_ceiling_cfg),
+            Err(MemError::EngineLimitsOverflow {
+                ceiling: usize::MAX
+            })
+        ));
     }
 }

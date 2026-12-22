@@ -166,13 +166,11 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_scan(
                 ),
             });
         }
-        // `is_provider_relation` sends every continuous aggregate to the
-        // provider scan above.
-        EngineType::ContinuousAggregate => {
+        // `is_provider_relation` sends every continuous aggregate and
+        // streaming materialized view to the provider scan above.
+        EngineType::ContinuousAggregate | EngineType::StreamingMaterializedView => {
             return Err(crate::Error::PlanError {
-                detail: format!(
-                    "scan on '{collection}': a continuous aggregate reads through its provider"
-                ),
+                detail: format!("scan on '{collection}': relation reads through its provider"),
             });
         }
     };
@@ -192,9 +190,11 @@ pub(in crate::control::planner::sql_plan_convert) fn is_provider_relation(
     collection: &str,
     engine: &EngineType,
 ) -> bool {
-    *engine == EngineType::ContinuousAggregate
-        || crate::control::server::pgwire::catalog::schema::catalog_collection_info(collection)
-            .is_some()
+    matches!(
+        engine,
+        EngineType::ContinuousAggregate | EngineType::StreamingMaterializedView
+    ) || crate::control::server::pgwire::catalog::schema::catalog_collection_info(collection)
+        .is_some()
 }
 
 /// Map `SqlPlan::DocumentIndexLookup` to a `DocumentOp::IndexedFetch` task.
@@ -326,8 +326,10 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_point_get(
                 rls_filters: Vec::new(),
                 system_time: SystemTimeScope::Current,
                 valid_at_ms: None,
+                include_version: false,
             })
         }
+
         // Columnar point get: emit a ColumnarOp::Scan with an `Eq` filter
         // on the PK column and limit=1. Columnar collections have no
         // document store, so routing to `DocumentOp::PointGet` silently
@@ -374,13 +376,11 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_point_get(
                 detail: format!("point get on '{collection}': array engine has no primary key"),
             });
         }
-        // nodedb-sql never rewrites a continuous-aggregate read into a
-        // point lookup.
-        EngineType::ContinuousAggregate => {
+        // nodedb-sql never rewrites a continuous-aggregate or streaming-MV
+        // read into a point lookup.
+        EngineType::ContinuousAggregate | EngineType::StreamingMaterializedView => {
             return Err(crate::Error::PlanError {
-                detail: format!(
-                    "point get on '{collection}': a continuous aggregate has no primary key"
-                ),
+                detail: format!("point get on '{collection}': relation has no primary key"),
             });
         }
     };

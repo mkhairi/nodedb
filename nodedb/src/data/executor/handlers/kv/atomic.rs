@@ -55,6 +55,7 @@ pub(in crate::data::executor) fn atomic_error_code(
         AtomicError::Unbound(error) => error.into(),
         AtomicError::RowTooLarge(error) => error.into(),
         AtomicError::Identity(error) => error.into(),
+        AtomicError::MemoryQuotaExceeded(error) => error.into(),
     }
 }
 
@@ -168,7 +169,10 @@ impl CoreLoop {
         debug!(core = self.core_id, %collection, delta, "kv incr");
 
         if self.kv_engine.is_over_budget() {
-            return self.response_error(task, ErrorCode::ResourcesExhausted);
+            return self.response_error(
+                task,
+                crate::data::executor::handlers::kv::over_budget_refusal(),
+            );
         }
 
         // `Incr` carries a TTL that installs a new absolute `expire_at_ms`
@@ -245,7 +249,10 @@ impl CoreLoop {
         debug!(core = self.core_id, %collection, %delta, "kv incr_float");
 
         if self.kv_engine.is_over_budget() {
-            return self.response_error(task, ErrorCode::ResourcesExhausted);
+            return self.response_error(
+                task,
+                crate::data::executor::handlers::kv::over_budget_refusal(),
+            );
         }
 
         let now_ms: u64 = self.epoch_system_ms.map_or_else(current_ms, |ms| ms as u64);
@@ -314,7 +321,10 @@ impl CoreLoop {
         debug!(core = self.core_id, %collection, "kv cas");
 
         if self.kv_engine.is_over_budget() {
-            return self.response_error(task, ErrorCode::ResourcesExhausted);
+            return self.response_error(
+                task,
+                crate::data::executor::handlers::kv::over_budget_refusal(),
+            );
         }
 
         let now_ms: u64 = self.epoch_system_ms.map_or_else(current_ms, |ms| ms as u64);
@@ -399,7 +409,10 @@ impl CoreLoop {
         debug!(core = self.core_id, %collection, "kv getset");
 
         if self.kv_engine.is_over_budget() {
-            return self.response_error(task, ErrorCode::ResourcesExhausted);
+            return self.response_error(
+                task,
+                crate::data::executor::handlers::kv::over_budget_refusal(),
+            );
         }
 
         let now_ms: u64 = self.epoch_system_ms.map_or_else(current_ms, |ms| ms as u64);

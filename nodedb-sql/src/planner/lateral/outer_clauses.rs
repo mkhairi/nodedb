@@ -97,7 +97,17 @@ impl LateralClauses<'_> {
     /// evaluated SELECT-list entries to `body`, the LATERAL join.
     pub(crate) fn finish(&self, body: LateralBody, joined: Vec<Filter>) -> Result<SqlPlan> {
         let joined_scope = self.joined_scope();
+        let window_functions = crate::planner::window::extract_window_functions(
+            self.select,
+            self.functions,
+            &joined_scope,
+        )?;
         if has_aggregation(self.select, self.functions) {
+            if !window_functions.is_empty() {
+                return Err(SqlError::FeatureNotSupported {
+                    detail: "window functions with GROUP BY or aggregates on lateral joins are not supported".into(),
+                });
+            }
             let input = body.into_plan(Vec::new(), joined);
             let clauses = crate::planner::aggregate_clauses::plan_aggregate_clauses(
                 self.select,
@@ -123,6 +133,13 @@ impl LateralClauses<'_> {
             SelectDistinct::None => false,
             SelectDistinct::All => true,
             SelectDistinct::On(on) => {
+                if !window_functions.is_empty() {
+                    return Err(SqlError::FeatureNotSupported {
+                        detail:
+                            "window functions with DISTINCT ON on lateral joins are not supported"
+                                .into(),
+                    });
+                }
                 return plan_distinct_on(DistinctOn {
                     input: body.into_plan(Vec::new(), Vec::new()),
                     filters: joined,
@@ -150,7 +167,7 @@ impl LateralClauses<'_> {
             LateralBody::Join(_) => !renames_inner,
             LateralBody::TopK(_) | LateralBody::Loop(_) => !evaluates && joined.is_empty(),
         };
-        if !distinct && direct {
+        if !distinct && direct && window_functions.is_empty() {
             let projection = body.projection().to_vec();
             return Ok(body.into_plan(projection, joined));
         }
@@ -175,7 +192,7 @@ impl LateralClauses<'_> {
             input: Box::new(input),
             filters: joined,
             projection,
-            window_functions: Vec::new(),
+            window_functions,
             sort_keys: Vec::new(),
             offset: 0,
             distinct,

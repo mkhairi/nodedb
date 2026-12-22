@@ -37,6 +37,7 @@ pub struct CreateRlsPolicyRequest<'a> {
     pub predicate_raw: &'a str,
     pub is_restrictive: bool,
     pub on_deny_raw: Option<&'a str>,
+    pub if_not_exists: bool,
     pub tenant_id_override: Option<u64>,
     /// Database the statement ran against. RLS enforcement looks policies
     /// up under `db_qualified(database_id, collection)` (the same key
@@ -160,6 +161,7 @@ pub async fn create_rls_policy(
         predicate_raw,
         is_restrictive,
         on_deny_raw,
+        if_not_exists,
         tenant_id_override,
         database_id,
     } = *req;
@@ -169,6 +171,14 @@ pub async fn create_rls_policy(
     // (`db_qualified`, applied to every op's `collection` field). Keep the
     // bare, user-typed name only for display (`SHOW RLS POLICIES`).
     let qualified_collection = db_qualified(database_id, collection);
+
+    if if_not_exists
+        && state
+            .rls
+            .policy_exists(tenant_id, &qualified_collection, name)
+    {
+        return Ok(status("CREATE RLS POLICY"));
+    }
 
     let policy_type_label = policy_type_raw.to_uppercase();
     let policy_type = match policy_type_label.as_str() {
@@ -205,6 +215,9 @@ pub async fn create_rls_policy(
         .rls
         .policy_exists(tenant_id, &qualified_collection, name)
     {
+        if if_not_exists {
+            return Ok(status("CREATE RLS POLICY"));
+        }
         return Err(DdlError::new(
             "42710",
             format!("RLS policy '{}' already exists on '{}'", name, collection),
@@ -321,7 +334,7 @@ pub fn show_rls_policies(
             .rls
             .all_policies(tenant_id, &db_qualified(database_id, coll))
     } else {
-        state.rls.all_policies_for_tenant(tenant_id)
+        state.rls.all_policies_for_database(tenant_id, database_id)
     };
 
     let columns = ColumnSpec::names(SHOW_RLS_POLICIES_COLUMNS);

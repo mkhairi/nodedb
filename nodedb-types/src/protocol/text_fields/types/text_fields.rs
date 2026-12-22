@@ -376,4 +376,37 @@ pub struct TextFields {
     /// `valid_from_ms` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid_until_ms: Option<i64>,
+
+    // ── Per-request auth ─────────────────────────────────────
+    /// Optional per-request authentication token (e.g. short-lived ES256 JWS),
+    /// capped at 4096 bytes on decode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_auth: Option<String>,
+
+    // ── Optimistic CAS ───────────────────────────────────────
+    /// Expected `sys_from` version for `OpCode::PointPutIfVersion`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u64>,
+
+    // ── Bitemporal point reads ───────────────────────────────
+    /// Optional system-time cut (epoch ms) for `OpCode::PointGetAsOf`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of_ms: Option<i64>,
+    /// Optional valid-time timestamp (epoch ms) for `OpCode::PointGetAsOf`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_at_ms: Option<i64>,
+
+    // ── Push change streams ──────────────────────────────────
+    /// Change stream name for `SubscribeChangeStream` / `AckChangeStream`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_name: Option<String>,
+    /// Consumer group name for `SubscribeChangeStream` / `AckChangeStream`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumer_group: Option<String>,
+    /// Partition ID for `AckChangeStream` / `SubscribeChangeStream`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partition: Option<u32>,
+    /// Initial or replenished in-flight batch credit count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credits: Option<u32>,
 }

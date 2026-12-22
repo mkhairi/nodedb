@@ -53,6 +53,11 @@ pub(super) fn plan_select_query(
     // `ORDER BY 2`, `GROUP BY 2` and `DISTINCT ON (2)` name the second
     // SELECT-list column, and a `*` counts as the columns it lists. Each
     // positional key becomes that column before any plan reads the clause.
+    // A `*` with no table expands to nothing, so it is refused before the
+    // grouped expansion drops it.
+    if select.from.is_empty() {
+        crate::planner::select::constant_select::refuse_wildcard(&select.projection)?;
+    }
     let mut stars = StarColumns::new(&select.from, catalog, functions, temporal);
     // A grouped SELECT lists a star's columns one by one, each a GROUP BY key.
     let expanded = expand_grouped_stars(select, functions, &mut stars)?;
@@ -1110,6 +1115,22 @@ mod tests {
         assert_eq!(hybrid.top_k, 5);
     }
 
+    #[test]
+    fn a_prefix_token_in_a_scored_query_is_refused() {
+        for sql in [
+            "SELECT id, bm25_score(body, 'rust:*') AS s FROM docs",
+            "SELECT id FROM docs ORDER BY bm25_score(body, 'lang rust:*') DESC LIMIT 5",
+            "SELECT id, rrf_score(vector_distance(emb, [1.0, 0.0]), bm25_score(title, 'rust:*')) \
+             AS s FROM docs LIMIT 5",
+        ] {
+            let err = try_plan_select_sql(sql).unwrap_err();
+            assert!(
+                matches!(err, SqlError::FeatureNotSupported { .. }),
+                "{sql}: {err:?}"
+            );
+        }
+    }
+
     /// The mode and fuzzy flag of a `Match` shape.
     fn match_options(search: &TextSearchPlan) -> (QueryMode, bool) {
         match &search.shape {
@@ -1238,6 +1259,18 @@ mod tests {
                 query: crate::fts_types::FtsQuery::Phrase(_),
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn text_match_trailing_prefix_operator_lowers_to_prefix_query() {
+        let plan = plan_select_sql("SELECT id FROM docs WHERE text_match(body, 'rust:*')");
+        assert!(matches!(
+            &text_plan(&plan).shape,
+            TextSearchShape::Match {
+                query: crate::fts_types::FtsQuery::Prefix(p),
+                ..
+            } if p == "rust"
         ));
     }
 

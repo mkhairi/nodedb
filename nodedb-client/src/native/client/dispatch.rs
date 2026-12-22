@@ -130,8 +130,26 @@ impl NodeDb for NativeClient {
         self.document_get_impl(collection, id).await
     }
 
+    async fn document_get_with_version(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> NodeDbResult<Option<(Document, u64)>> {
+        self.document_get_with_version_impl(collection, id).await
+    }
+
     async fn document_put(&self, collection: &str, doc: Document) -> NodeDbResult<()> {
         self.document_put_impl(collection, doc).await
+    }
+
+    async fn document_put_if_version(
+        &self,
+        collection: &str,
+        doc: Document,
+        expected_version: u64,
+    ) -> NodeDbResult<bool> {
+        self.document_put_if_version_impl(collection, doc, expected_version)
+            .await
     }
 
     async fn document_put_with_valid_time(
@@ -142,6 +160,17 @@ impl NodeDb for NativeClient {
         valid_until_ms: Option<i64>,
     ) -> NodeDbResult<()> {
         self.document_put_with_valid_time_impl(collection, doc, valid_from_ms, valid_until_ms)
+            .await
+    }
+
+    async fn document_get_as_of(
+        &self,
+        collection: &str,
+        id: &str,
+        as_of_ms: Option<i64>,
+        valid_time_ms: Option<i64>,
+    ) -> NodeDbResult<Option<Document>> {
+        self.document_get_as_of_impl(collection, id, as_of_ms, valid_time_ms)
             .await
     }
 

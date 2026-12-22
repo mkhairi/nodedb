@@ -32,6 +32,12 @@ impl CatalogEntry {
             | Self::PutCollectionIfAbsent(_)
             | Self::DeactivateCollection { .. }
             | Self::PurgeCollection { .. } => true,
+            Self::PutEmergencyLockdown { .. }
+            | Self::ClearEmergencyLockdown
+            | Self::PutRecoveryKey { .. }
+            | Self::ClearRecoveryKey
+            | Self::PutBlacklistEntry { .. }
+            | Self::DeleteBlacklistEntry { .. } => true,
             Self::PutUser(_)
             | Self::DropUser { .. }
             | Self::PutRole(_)
@@ -130,6 +136,8 @@ impl CatalogEntry {
             | Self::DropSpatialRefSys { .. }
             | Self::PutCredential(_)
             | Self::DropCredential { .. }
+            | Self::PutPushProvider(_)
+            | Self::DeletePushProvider { .. }
             | Self::AdoptDeactivationTime { .. } => false,
         }
     }

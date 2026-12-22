@@ -37,6 +37,7 @@ mod notice;
 pub mod outcome;
 pub mod overlay_drop;
 mod params;
+pub mod peer_scope;
 pub mod pending_shard_reads;
 mod predicted_stage;
 pub mod read_consistency;

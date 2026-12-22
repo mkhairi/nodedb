@@ -4,10 +4,8 @@
 
 use crate::control::planner::procedural::executor::bindings::RowBindings;
 use crate::control::planner::procedural::executor::core::{AtomicBody, StatementExecutor};
-use crate::control::security::identity::{
-    AuthMethod, AuthenticatedIdentity, CatalogPrincipal, Role,
-};
-use crate::control::security::session_identity::build_owner_database_set;
+use crate::control::security::identity::{AuthenticatedIdentity, Role};
+use crate::control::server::session_auth::resolve_live_owner_identity;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
 
@@ -59,7 +57,7 @@ pub(super) async fn execute_job(
     // One budget for the whole job — retries consume the same wall-clock
     // and fuel pool as the first attempt so a runaway job can't double
     // its timeout by failing once.
-    let mut budget = ExecutionBudget::new(100_000, job_timeout_secs);
+    let mut budget = ExecutionBudget::new(100_000, job_timeout_secs)?;
 
     // A job runs with no cross-shard origin, so it holds no cross-node
     // write, and its `PUBLISH TO` messages commit in its redo record.
@@ -108,61 +106,24 @@ fn resolve_owner_identity(
     sched: &ScheduleDef,
 ) -> crate::Result<AuthenticatedIdentity> {
     let sched_tenant = TenantId::new(sched.tenant_id);
-    let deny = |reason: String| crate::Error::RejectedAuthz {
-        tenant_id: sched_tenant,
-        resource: reason,
-    };
+    let subject = format!("schedule '{}'", sched.name);
+    let identity =
+        resolve_live_owner_identity(state, &sched.owner, sched_tenant, &subject, "scheduler")?;
 
-    let user = state
-        .credentials
-        .get_user_including_inactive(&sched.owner)
-        .ok_or_else(|| {
-            deny(format!(
-                "schedule '{}' owner '{}' does not exist",
-                sched.name, sched.owner
-            ))
-        })?;
-
-    if !user.is_active {
-        return Err(deny(format!(
-            "schedule '{}' owner '{}' is inactive",
-            sched.name, sched.owner
-        )));
-    }
-
-    if !user.is_superuser && user.tenant_id.as_u64() != sched.tenant_id {
-        return Err(deny(format!(
-            "schedule '{}' owner '{}' does not belong to tenant {}",
-            sched.name, sched.owner, sched.tenant_id
-        )));
-    }
-
-    let has_schedule_privilege = user.is_superuser
-        || user.roles.contains(&Role::Superuser)
-        || user.roles.contains(&Role::TenantAdmin);
+    let has_schedule_privilege = identity.is_superuser()
+        || identity.has_role(&Role::Superuser)
+        || identity.has_role(&Role::TenantAdmin);
     if !has_schedule_privilege {
-        return Err(deny(format!(
-            "schedule '{}' owner '{}' lacks superuser or tenant_admin role",
-            sched.name, sched.owner
-        )));
+        return Err(crate::Error::RejectedAuthz {
+            tenant_id: sched_tenant,
+            resource: format!(
+                "{subject} owner '{}' lacks superuser or tenant_admin role",
+                sched.owner
+            ),
+        });
     }
 
-    let default_database =
-        (user.default_database_id != 0).then(|| DatabaseId::new(user.default_database_id));
-    let accessible_databases = build_owner_database_set(state, &user);
-
-    Ok(AuthenticatedIdentity::from_catalog_principal(
-        CatalogPrincipal {
-            user_id: user.user_id,
-            username: user.username,
-            tenant_id: sched_tenant,
-            auth_method: AuthMethod::Trust,
-            roles: user.roles,
-            is_superuser: user.is_superuser,
-            default_database,
-            accessible_databases,
-        },
-    ))
+    Ok(identity)
 }
 
 #[cfg(test)]
@@ -248,6 +209,50 @@ mod tests {
             .await
             .expect_err("demoted owner schedule execution must fail");
         assert!(matches!(exec_err, crate::Error::RejectedAuthz { .. }));
+    }
+
+    #[test]
+    fn resolve_owner_identity_refuses_a_tenant_admin_owner_during_a_lockdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, state, _, _) = crate::event::test_utils::event_test_deps(&dir);
+        state
+            .credentials
+            .create_user("tadm", "pw", TenantId::new(1), vec![Role::TenantAdmin])
+            .unwrap();
+        state
+            .credentials
+            .create_user("su", "pw", TenantId::new(1), vec![Role::Superuser])
+            .unwrap();
+        let admin_job = sample_schedule("tadm", 1, "BEGIN RETURN 1; END");
+        let super_job = sample_schedule("su", 1, "BEGIN RETURN 1; END");
+
+        state.emergency.lockdown("drill");
+        let err = resolve_owner_identity(&state, &admin_job)
+            .expect_err("a lockdown refuses a tenant_admin owner's job");
+        assert!(matches!(err, crate::Error::RejectedAuthz { .. }));
+        resolve_owner_identity(&state, &super_job).expect("a superuser owner still runs");
+
+        state.emergency.unlock();
+        resolve_owner_identity(&state, &admin_job).expect("the job runs again after the unlock");
+    }
+
+    #[test]
+    fn resolve_owner_identity_refuses_a_banned_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, state, _, _) = crate::event::test_utils::event_test_deps(&dir);
+        let uid = state
+            .credentials
+            .create_user("tadm", "pw", TenantId::new(1), vec![Role::TenantAdmin])
+            .unwrap();
+        let sched = sample_schedule("tadm", 1, "BEGIN RETURN 1; END");
+        resolve_owner_identity(&state, &sched).expect("an unbanned owner resolves");
+
+        state
+            .blacklist
+            .blacklist_user(&uid.to_string(), "drill", "test", 0)
+            .unwrap();
+        let err = resolve_owner_identity(&state, &sched).expect_err("a banned owner is refused");
+        assert!(matches!(err, crate::Error::RejectedAuthz { .. }));
     }
 
     #[tokio::test]

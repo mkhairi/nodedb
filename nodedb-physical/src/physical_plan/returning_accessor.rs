@@ -86,6 +86,7 @@ macro_rules! match_returning_slot {
                 | DocumentOp::Scan { .. }
                 | DocumentOp::RangeScan { .. }
                 | DocumentOp::Register { .. }
+                | DocumentOp::RegisterBatch(_)
                 | DocumentOp::IndexLookup { .. }
                 | DocumentOp::IndexedFetch { .. }
                 | DocumentOp::DropIndex { .. }
@@ -430,6 +431,7 @@ mod tests {
                 system_time: nodedb_types::SystemTimeScope::Current,
                 returning: None,
                 rls_filters: Vec::new(),
+                limit: None,
             }),
             PhysicalPlan::Columnar(ColumnarOp::ResolvedUpdate {
                 collection: collection.clone(),

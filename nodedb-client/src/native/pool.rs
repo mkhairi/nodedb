@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use nodedb_types::error::{ErrorCode, NodeDbError, NodeDbResult};
 use nodedb_types::protocol::AuthMethod;
-use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 use super::connection::NativeConnection;
 pub use super::pool_config::{NegotiatedMeta, PoolConfig};
@@ -48,14 +48,14 @@ struct PoolInner {
 pub struct Pool {
     config: PoolConfig,
     inner: Arc<PoolInner>,
-    semaphore: Semaphore,
+    semaphore: Arc<Semaphore>,
 }
 
 impl Pool {
     /// Create a new pool with the given configuration.
     pub fn new(config: PoolConfig) -> Self {
         let max_size = config.max_size;
-        let semaphore = Semaphore::new(max_size);
+        let semaphore = Arc::new(Semaphore::new(max_size));
         Self {
             config,
             inner: Arc::new(PoolInner {
@@ -108,89 +108,32 @@ impl Pool {
         self.acquire_inner(self.config.max_auth_retries > 0).await
     }
 
-    /// Acquire a connection without refreshing on `AUTH_EXPIRED` (for commit/rollback).
-    pub(super) async fn acquire_no_refresh(&self) -> NodeDbResult<PooledConnection<'_>> {
-        self.acquire_inner(false).await
+    /// Acquire an owned idle or fresh connection (blocking if `max_size` are busy).
+    pub(super) async fn acquire_owned(&self) -> NodeDbResult<OwnedPooledConnection> {
+        let permit = tokio::time::timeout(
+            self.config.connect_timeout,
+            Arc::clone(&self.semaphore).acquire_owned(),
+        )
+        .await
+        .map_err(|_| NodeDbError::sync_connection_failed("pool acquire timeout"))?
+        .map_err(|_| NodeDbError::sync_connection_failed("pool closed"))?;
+        let (conn, auth_gen, token_exp) = self
+            .acquire_conn_parts(self.config.max_auth_retries > 0)
+            .await?;
+        Ok(PoolGuard::new(
+            conn,
+            auth_gen,
+            token_exp,
+            &self.inner,
+            permit,
+        ))
     }
 
-    /// Discard a stale connection, refresh the bearer token (coalescing across
-    /// concurrent callers on the same or older generation), purge older idle
-    /// connections, and acquire a fresh connection.
-    pub async fn refresh_and_acquire<'a>(
-        &'a self,
-        stale: PooledConnection<'_>,
-    ) -> NodeDbResult<PooledConnection<'a>> {
-        let stale_gen = stale.auth_gen();
-        stale.discard();
-        self.refresh_token_if_stale(stale_gen).await?;
-        self.acquire_inner(false).await
-    }
-
-    async fn acquire_inner(
+    async fn connect_and_auth(
         &self,
-        mut allow_auth_refresh: bool,
-    ) -> NodeDbResult<PooledConnection<'_>> {
-        let permit = tokio::time::timeout(self.config.connect_timeout, self.semaphore.acquire())
-            .await
-            .map_err(|_| NodeDbError::sync_connection_failed("pool acquire timeout"))?
-            .map_err(|_| NodeDbError::sync_connection_failed("pool closed"))?;
-
-        let mut auth_refreshed = false;
-
-        loop {
-            let current_gen = self.inner.auth_gen.load(Ordering::Acquire);
-            let idle_conn = {
-                let mut idle = self.inner.idle.lock().unwrap_or_else(|e| e.into_inner());
-                let mut found = None;
-                while let Some(entry) = idle.pop_front() {
-                    if entry.auth_gen >= current_gen {
-                        found = Some(entry);
-                        break;
-                    }
-                }
-                found
-            };
-
-            let Some(mut entry) = idle_conn else {
-                break;
-            };
-
-            if entry.token_exp.is_some_and(|exp| exp <= now_unix_secs())
-                && allow_auth_refresh
-                && !auth_refreshed
-                && self.config.token_provider.is_some()
-            {
-                drop(entry.conn);
-                auth_refreshed = true;
-                self.refresh_token_if_stale(entry.auth_gen).await?;
-                continue;
-            }
-
-            match entry.conn.ping().await {
-                Ok(()) => {
-                    return Ok(PooledConnection {
-                        conn: Some(entry.conn),
-                        auth_gen: entry.auth_gen,
-                        token_exp: entry.token_exp,
-                        inner: Arc::clone(&self.inner),
-                        _permit: permit,
-                    });
-                }
-                Err(e) if e.code() == ErrorCode::AUTH_EXPIRED => {
-                    drop(entry.conn);
-                    if allow_auth_refresh && !auth_refreshed && self.config.token_provider.is_some()
-                    {
-                        self.refresh_token_if_stale(entry.auth_gen).await?;
-                        allow_auth_refresh = false;
-                        auth_refreshed = true;
-                        continue;
-                    }
-                    return Err(e);
-                }
-                Err(_) => {}
-            }
-        }
-
+        allow_auth_refresh: bool,
+        auth_refreshed: &mut bool,
+    ) -> NodeDbResult<(NativeConnection, u64, Option<u64>)> {
         let tls_client_config = if self.config.tls.enabled {
             Some(
                 self.inner
@@ -205,9 +148,9 @@ impl Pool {
             None
         };
 
-        let (conn, conn_gen, token_exp) = loop {
+        loop {
             let (auth_method, conn_gen, token_exp) = self
-                .resolve_connect_auth(allow_auth_refresh, &mut auth_refreshed)
+                .resolve_connect_auth(allow_auth_refresh, auth_refreshed)
                 .await?;
             let addr = self.config.addr.clone();
             let server_name = self.config.tls.server_name.clone();
@@ -229,21 +172,139 @@ impl Pool {
                 .authenticate(auth_method, self.config.database.as_deref())
                 .await
             {
-                Ok(()) => break (conn, conn_gen, token_exp),
+                Ok(()) => return Ok((conn, conn_gen, token_exp)),
                 Err(e)
                     if (e.code() == ErrorCode::AUTH_EXPIRED
                         || e.code() == ErrorCode::AUTHENTICATION_FAILED)
                         && allow_auth_refresh
-                        && !auth_refreshed
+                        && !*auth_refreshed
                         && self.config.token_provider.is_some() =>
                 {
                     drop(conn);
-                    auth_refreshed = true;
+                    *auth_refreshed = true;
                     self.refresh_token_if_stale(conn_gen).await?;
                 }
                 Err(e) => return Err(e),
             }
-        };
+        }
+    }
+
+    /// Dial a dedicated, authenticated [`NativeConnection`] using this pool's
+    /// config/TLS/handshake/auth without acquiring the pool semaphore.
+    /// Used by long-lived push subscriptions so they never starve RPCs.
+    pub(crate) async fn dial_dedicated(&self) -> NodeDbResult<NativeConnection> {
+        let mut auth_refreshed = false;
+        let (conn, _conn_gen, _token_exp) =
+            self.connect_and_auth(true, &mut auth_refreshed).await?;
+        Ok(conn)
+    }
+
+    /// Acquire a connection without refreshing on `AUTH_EXPIRED` (for commit/rollback).
+    pub(super) async fn acquire_no_refresh(&self) -> NodeDbResult<PooledConnection<'_>> {
+        self.acquire_inner(false).await
+    }
+
+    /// Discard a stale connection, refresh the bearer token (coalescing across
+    /// concurrent callers on the same or older generation), purge older idle
+    /// connections, and acquire a fresh connection.
+    pub async fn refresh_and_acquire<'a>(
+        &'a self,
+        stale: PooledConnection<'_>,
+    ) -> NodeDbResult<PooledConnection<'a>> {
+        let stale_gen = stale.auth_gen();
+        stale.discard();
+        self.refresh_token_if_stale(stale_gen).await?;
+        self.acquire_inner(false).await
+    }
+
+    async fn acquire_inner(&self, allow_auth_refresh: bool) -> NodeDbResult<PooledConnection<'_>> {
+        let permit = tokio::time::timeout(self.config.connect_timeout, self.semaphore.acquire())
+            .await
+            .map_err(|_| NodeDbError::sync_connection_failed("pool acquire timeout"))?
+            .map_err(|_| NodeDbError::sync_connection_failed("pool closed"))?;
+        let (conn, auth_gen, token_exp) = self.acquire_conn_parts(allow_auth_refresh).await?;
+        Ok(PoolGuard::new(
+            conn,
+            auth_gen,
+            token_exp,
+            &self.inner,
+            permit,
+        ))
+    }
+
+    async fn acquire_conn_parts(
+        &self,
+        mut allow_auth_refresh: bool,
+    ) -> NodeDbResult<(NativeConnection, u64, Option<u64>)> {
+        let mut auth_refreshed = false;
+
+        loop {
+            let current_gen = self.inner.auth_gen.load(Ordering::Acquire);
+            let idle_conn = {
+                let mut idle = self.inner.idle.lock().unwrap_or_else(|e| e.into_inner());
+                let mut found = None;
+                while let Some(entry) = idle.pop_front() {
+                    if entry.auth_gen >= current_gen {
+                        found = Some(entry);
+                        break;
+                    }
+                }
+                found
+            };
+
+            let Some(mut entry) = idle_conn else {
+                break;
+            };
+
+            let leeway = self.config.token_expiry_leeway_secs;
+            if entry
+                .token_exp
+                .is_some_and(|exp| exp <= now_unix_secs().saturating_add(leeway))
+                && allow_auth_refresh
+                && !auth_refreshed
+                && self.config.token_provider.is_some()
+            {
+                auth_refreshed = true;
+                let new_gen = self.refresh_token_if_stale(entry.auth_gen).await?;
+                if let Some((token, tok_gen, tok_exp)) = self.cached_token()
+                    && tok_gen == new_gen
+                {
+                    let auth_method = self.oidc_auth(token);
+                    if entry
+                        .conn
+                        .reauth(auth_method, self.config.database.as_deref())
+                        .await
+                        .is_ok()
+                    {
+                        return Ok((entry.conn, new_gen, tok_exp));
+                    }
+                }
+                drop(entry.conn);
+                continue;
+            }
+
+            match entry.conn.ping().await {
+                Ok(()) => {
+                    return Ok((entry.conn, entry.auth_gen, entry.token_exp));
+                }
+                Err(e) if e.code() == ErrorCode::AUTH_EXPIRED => {
+                    drop(entry.conn);
+                    if allow_auth_refresh && !auth_refreshed && self.config.token_provider.is_some()
+                    {
+                        self.refresh_token_if_stale(entry.auth_gen).await?;
+                        allow_auth_refresh = false;
+                        auth_refreshed = true;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
+        }
+
+        let (conn, conn_gen, token_exp) = self
+            .connect_and_auth(allow_auth_refresh, &mut auth_refreshed)
+            .await?;
 
         // Capture negotiated metadata from the first handshake.
         {
@@ -258,13 +319,7 @@ impl Pool {
             }
         }
 
-        Ok(PooledConnection {
-            conn: Some(conn),
-            auth_gen: conn_gen,
-            token_exp,
-            inner: Arc::clone(&self.inner),
-            _permit: permit,
-        })
+        Ok((conn, conn_gen, token_exp))
     }
 
     async fn resolve_connect_auth(
@@ -297,7 +352,11 @@ impl Pool {
             }
         };
 
-        if exp.is_some_and(|e| e <= now_unix_secs()) && allow_auth_refresh && !*auth_refreshed {
+        let leeway = self.config.token_expiry_leeway_secs;
+        if exp.is_some_and(|e| e <= now_unix_secs().saturating_add(leeway))
+            && allow_auth_refresh
+            && !*auth_refreshed
+        {
             *auth_refreshed = true;
             self.refresh_token_if_stale(auth_gen).await?;
             if let Some(fresh) = self.cached_token() {
@@ -355,19 +414,44 @@ impl Pool {
     }
 }
 
-/// A connection borrowed from the pool.
+/// A connection taken from the pool, held with its pool permit `P`.
 ///
 /// Returns to the idle queue synchronously on drop (no spawned tasks) unless
 /// [`discard`](Self::discard) is called or the pool's auth generation advanced.
-pub struct PooledConnection<'a> {
+pub struct PoolGuard<P> {
     conn: Option<NativeConnection>,
     auth_gen: u64,
     token_exp: Option<u64>,
     inner: Arc<PoolInner>,
-    _permit: SemaphorePermit<'a>,
+    _permit: P,
 }
 
-impl PooledConnection<'_> {
+/// A connection borrowed from the pool for one call.
+pub type PooledConnection<'a> = PoolGuard<SemaphorePermit<'a>>;
+
+/// An owned connection borrowed from the pool without borrowing `&Pool`.
+///
+/// Used to pin a connection across transaction or session-parameter lifetime
+/// on [`super::client::NativeClient`].
+pub(super) type OwnedPooledConnection = PoolGuard<OwnedSemaphorePermit>;
+
+impl<P> PoolGuard<P> {
+    fn new(
+        conn: NativeConnection,
+        auth_gen: u64,
+        token_exp: Option<u64>,
+        inner: &Arc<PoolInner>,
+        permit: P,
+    ) -> Self {
+        Self {
+            conn: Some(conn),
+            auth_gen,
+            token_exp,
+            inner: Arc::clone(inner),
+            _permit: permit,
+        }
+    }
+
     /// Auth generation under which this connection was authenticated.
     pub fn auth_gen(&self) -> u64 {
         self.auth_gen
@@ -380,41 +464,50 @@ impl PooledConnection<'_> {
     }
 }
 
-impl std::ops::Deref for PooledConnection<'_> {
+impl<P> std::ops::Deref for PoolGuard<P> {
     type Target = NativeConnection;
     fn deref(&self) -> &NativeConnection {
         self.conn.as_ref().expect("connection taken")
     }
 }
 
-impl std::ops::DerefMut for PooledConnection<'_> {
+impl<P> std::ops::DerefMut for PoolGuard<P> {
     fn deref_mut(&mut self) -> &mut NativeConnection {
         self.conn.as_mut().expect("connection taken")
     }
 }
 
-impl Drop for PooledConnection<'_> {
+impl<P> Drop for PoolGuard<P> {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            if conn.is_tainted() || self.auth_gen < self.inner.auth_gen.load(Ordering::Acquire) {
-                return;
-            }
-            // Synchronous return to idle queue — no async, no spawned tasks.
-            let mut idle = self.inner.idle.lock().unwrap_or_else(|e| e.into_inner());
-            // Re-check auth_gen under the idle lock so a concurrent refresh's
-            // retain() cannot miss this connection.
-            if self.auth_gen < self.inner.auth_gen.load(Ordering::Acquire) {
-                return;
-            }
-            if idle.len() < self.inner.max_size {
-                idle.push_back(IdleConn {
-                    conn,
-                    auth_gen: self.auth_gen,
-                    token_exp: self.token_exp,
-                });
-            }
-            // else: too many idle connections — drop this one.
+        return_conn_to_idle(&self.inner, self.conn.take(), self.auth_gen, self.token_exp);
+    }
+}
+
+fn return_conn_to_idle(
+    inner: &PoolInner,
+    conn: Option<NativeConnection>,
+    auth_gen: u64,
+    token_exp: Option<u64>,
+) {
+    if let Some(conn) = conn {
+        if conn.is_tainted() || auth_gen < inner.auth_gen.load(Ordering::Acquire) {
+            return;
         }
+        // Synchronous return to idle queue — no async, no spawned tasks.
+        let mut idle = inner.idle.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-check auth_gen under the idle lock so a concurrent refresh's
+        // retain() cannot miss this connection.
+        if auth_gen < inner.auth_gen.load(Ordering::Acquire) {
+            return;
+        }
+        if idle.len() < inner.max_size {
+            idle.push_back(IdleConn {
+                conn,
+                auth_gen,
+                token_exp,
+            });
+        }
+        // else: too many idle connections — drop this one.
     }
 }
 

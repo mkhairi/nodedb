@@ -397,6 +397,12 @@ pub(super) fn dispatch_to_data_plane_inner(
 }
 
 async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate::Result<Response> {
+    if crate::control::server::shared::session::ddl_buffer::has_pending_local_registrations() {
+        crate::control::server::shared::session::ddl_buffer::flush_pending_local_registrations(
+            shared,
+        )
+        .await?;
+    }
     let DataPlaneDispatch {
         tenant_id,
         database_id,
@@ -461,7 +467,7 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
         )
         .await?;
         match resolved {
-            crate::control::server::exchange::Resolved::Plan(p)
+            crate::control::server::exchange::Resolved::Plan(p, _)
                 if read_route == ReadRoute::Owned =>
             {
                 spill_guard.collect_from_plan(&p);
@@ -478,7 +484,7 @@ async fn dispatch_step(shared: &SharedState, params: DataPlaneDispatch) -> crate
                     super::owner_read::OwnedRead::Served(response) => return Ok(response),
                 }
             }
-            crate::control::server::exchange::Resolved::Plan(p) => {
+            crate::control::server::exchange::Resolved::Plan(p, _) => {
                 spill_guard.collect_from_plan(&p);
                 *p
             }
@@ -754,6 +760,7 @@ mod tests {
                 rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
                 valid_at_ms: None,
+                include_version: false,
             },
         )
     }
@@ -876,6 +883,7 @@ mod tests {
                 resolved_sum_targets: Vec::new(),
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
                 valid_time: Default::default(),
+                expected_version: None,
             },
         );
 

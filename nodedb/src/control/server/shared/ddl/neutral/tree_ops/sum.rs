@@ -76,7 +76,8 @@ pub async fn tree_sum(
             .credentials
             .catalog()
             .load_collections_for_tenant(database_id, tenant_id.as_u64())
-            .unwrap_or_default()
+            // An empty list here skips every grant check and sums to zero.
+            .map_err(|e| DdlError::from_error_in_context("load tenant collections", &e))?
             .into_iter()
             .map(|c| c.name)
             .collect()
@@ -178,6 +179,7 @@ pub async fn tree_sum(
                     rls_filters: Vec::new(),
                     system_time: nodedb_types::SystemTimeScope::Current,
                     valid_at_ms: None,
+                    include_version: false,
                 });
             gate.inject_rls(&mut get_plan)?;
             // The funnel serves the point read from the collection's owning

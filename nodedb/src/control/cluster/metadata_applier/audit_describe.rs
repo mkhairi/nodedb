@@ -117,6 +117,14 @@ pub(crate) fn describe_entry(e: &catalog_entry::CatalogEntry) -> (String, u64, S
         ),
         E::PutDatabaseQuota { db_id, .. } => (format!("quota:db:{db_id}"), 0, String::new()),
         E::DeleteDatabaseQuota { db_id } => (format!("quota:db:{db_id}"), 0, String::new()),
+        E::PutEmergencyLockdown { .. } => ("emergency:lockdown".to_string(), 0, String::new()),
+        E::ClearEmergencyLockdown => ("emergency:lockdown".to_string(), 0, String::new()),
+        E::PutBlacklistEntry { key, .. } | E::DeleteBlacklistEntry { key } => {
+            (format!("blacklist:{key}"), 0, String::new())
+        }
+        E::PutRecoveryKey { .. } | E::ClearRecoveryKey => {
+            ("emergency:recovery_key".to_string(), 0, String::new())
+        }
         E::PutTenantQuota {
             db_id, tenant_id, ..
         } => (
@@ -220,6 +228,28 @@ pub(crate) fn describe_entry(e: &catalog_entry::CatalogEntry) -> (String, u64, S
         E::DropCredential { tenant_id, name } => {
             (format!("credential:{tenant_id}:{name}"), 0, String::new())
         }
+        E::PutPushProvider(row) => (
+            format!(
+                "push_provider:{}:{}:{}",
+                row.database_id.as_u64(),
+                row.tenant_id,
+                row.provider
+            ),
+            0,
+            row.project_id.clone(),
+        ),
+        E::DeletePushProvider {
+            database_id,
+            tenant_id,
+            provider,
+        } => (
+            format!(
+                "push_provider:{}:{tenant_id}:{provider}",
+                database_id.as_u64()
+            ),
+            0,
+            String::new(),
+        ),
         E::CommitConsumerOffsets(c) => (
             format!(
                 "consumer_group:{}:{}:{}:{}",

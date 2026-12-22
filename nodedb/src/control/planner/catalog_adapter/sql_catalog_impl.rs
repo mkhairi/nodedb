@@ -34,6 +34,7 @@ impl SqlCatalog for OriginCatalog {
             .with_session_user(&self.session_user)
             .with_current_database(current_database)
             .with_client_encoding(&self.client_encoding)
+            .with_jwt_claims(self.jwt_claims.clone())
     }
 
     /// Resolve any relation name to planner metadata. Catalog tables
@@ -75,9 +76,17 @@ impl SqlCatalog for OriginCatalog {
             .ok()
             .flatten()
         else {
-            // Collections and continuous aggregates share one relation
-            // namespace, so a name no collection holds can be an aggregate.
-            return super::cagg_relation::continuous_aggregate_relation(
+            // Collections, continuous aggregates, and streaming MVs share one
+            // relation namespace.
+            if let Some(info) = super::cagg_relation::continuous_aggregate_relation(
+                catalog,
+                self.database_id,
+                self.tenant_id,
+                name,
+            )? {
+                return Ok(Some(info));
+            }
+            return super::streaming_mv_relation::streaming_mv_relation(
                 catalog,
                 self.database_id,
                 self.tenant_id,
@@ -116,12 +125,24 @@ impl SqlCatalog for OriginCatalog {
             stored.name.clone(),
         );
         let version = stored.descriptor_version.max(1);
+        let index_descriptor_id = DescriptorId::new(
+            self.database_id.as_u64(),
+            self.tenant_id,
+            DescriptorKind::Index,
+            stored.name.clone(),
+        );
+        let index_epoch = self.credentials.catalog().collection_index_epoch(
+            self.database_id.as_u64(),
+            self.tenant_id,
+            &stored.name,
+        );
         {
             let mut guard = self
                 .recorded_versions
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             guard.record(descriptor_id.clone(), version);
+            guard.record_unleased(index_descriptor_id, index_epoch);
         }
 
         // Drain observation: if a DDL is currently draining
@@ -282,10 +303,25 @@ impl SqlCatalog for OriginCatalog {
             DescriptorKind::Collection,
             stored.name.clone(),
         );
-        self.recorded_versions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .record(descriptor_id, stored.descriptor_version.max(1));
+        let index_descriptor_id = DescriptorId::new(
+            self.database_id.as_u64(),
+            self.tenant_id,
+            DescriptorKind::Index,
+            stored.name.clone(),
+        );
+        let index_epoch = self.credentials.catalog().collection_index_epoch(
+            self.database_id.as_u64(),
+            self.tenant_id,
+            &stored.name,
+        );
+        {
+            let mut guard = self
+                .recorded_versions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.record(descriptor_id, stored.descriptor_version.max(1));
+            guard.record_unleased(index_descriptor_id, index_epoch);
+        }
 
         Some(
             crate::control::server::pgwire::catalog::oid::stable_collection_oid(

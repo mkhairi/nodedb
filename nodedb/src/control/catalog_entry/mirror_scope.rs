@@ -71,6 +71,8 @@ impl CatalogEntry {
             }
             Self::PutCloneSourceDrain(row) => one(row.clone_database_id()),
             Self::PutArray(stored) => one(stored.array_id.database_id),
+            Self::PutPushProvider(row) => one(row.database_id),
+            Self::DeletePushProvider { database_id, .. } => one(*database_id),
 
             Self::DeactivateCollection { database_id, .. }
             | Self::PurgeCollection { database_id, .. }
@@ -148,7 +150,13 @@ impl CatalogEntry {
             | Self::PutDatabaseQuota { .. }
             | Self::DeleteDatabaseQuota { .. }
             | Self::PutTenantQuota { .. }
-            | Self::DeleteTenantQuota { .. } => UNSCOPED,
+            | Self::DeleteTenantQuota { .. }
+            | Self::PutEmergencyLockdown { .. }
+            | Self::ClearEmergencyLockdown
+            | Self::PutRecoveryKey { .. }
+            | Self::ClearRecoveryKey
+            | Self::PutBlacklistEntry { .. }
+            | Self::DeleteBlacklistEntry { .. } => UNSCOPED,
 
             // How far the mirror followed its source: the applier's own row.
             Self::PutMirrorCutState { .. } => UNSCOPED,

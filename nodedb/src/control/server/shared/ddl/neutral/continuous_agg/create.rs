@@ -49,6 +49,7 @@ pub struct CreateContinuousAggregateRequest<'a> {
     pub aggregate_exprs_raw: &'a str,
     pub group_by: &'a [String],
     pub with_clause_raw: &'a str,
+    pub if_not_exists: bool,
     /// Session database the continuous aggregate is created in. Scopes
     /// catalog lookups and Data-Plane dispatch routing.
     pub database_id: DatabaseId,
@@ -67,6 +68,7 @@ pub async fn create_continuous_aggregate(
         aggregate_exprs_raw,
         group_by,
         with_clause_raw,
+        if_not_exists,
         database_id,
     } = *req;
     crate::control::server::shared::ddl::neutral::object_permission::require_create_permission(
@@ -75,6 +77,19 @@ pub async fn create_continuous_aggregate(
         database_id,
         "continuous aggregates",
     )?;
+    if if_not_exists
+        && state
+            .credentials
+            .catalog()
+            .get_continuous_aggregate(database_id.as_u64(), identity.tenant_id.as_u64(), name)
+            .map_err(|e| DdlError::from_error(&e))?
+            .is_some()
+    {
+        return Ok(vec![DdlResult::Status {
+            command: "CREATE CONTINUOUS AGGREGATE".to_string(),
+            rows_affected: None,
+        }]);
+    }
     // Reconstruct minimal SQL for parse_create_sql reuse.
     // This avoids duplicating the complex AggregateExpr parsing logic.
     let reconstructed = format!(
@@ -134,6 +149,12 @@ pub async fn create_continuous_aggregate(
         if let Ok(Some(_)) =
             catalog.get_continuous_aggregate(database_id.as_u64(), tenant_id.as_u64(), &def.name)
         {
+            if if_not_exists {
+                return Ok(vec![DdlResult::Status {
+                    command: "CREATE CONTINUOUS AGGREGATE".to_string(),
+                    rows_affected: None,
+                }]);
+            }
             return Err(err(
                 "42P07",
                 format!("continuous aggregate '{}' already exists", def.name),
@@ -145,6 +166,16 @@ pub async fn create_continuous_aggregate(
             return Err(err(
                 "42P07",
                 format!("relation '{}' already exists as a collection", def.name),
+            ));
+        }
+        if catalog
+            .get_array_in_database(tenant_id, database_id, &def.name)
+            .map_err(|error| DdlError::from_error(&error))?
+            .is_some()
+        {
+            return Err(err(
+                "42P07",
+                format!("relation '{}' already exists as an array", def.name),
             ));
         }
         if crate::control::server::pgwire::catalog::schema::catalog_collection_info(&def.name)
@@ -610,6 +641,7 @@ mod tests {
                 group_by: &[],
                 with_clause_raw: "",
                 database_id: DatabaseId::DEFAULT,
+                if_not_exists: false,
             },
         )
         .await
@@ -658,6 +690,7 @@ mod tests {
                 group_by: &[],
                 with_clause_raw: "",
                 database_id: DatabaseId::DEFAULT,
+                if_not_exists: false,
             },
         )
         .await
@@ -691,6 +724,7 @@ mod tests {
                 group_by: &[],
                 with_clause_raw: "",
                 database_id: DatabaseId::DEFAULT,
+                if_not_exists: false,
             },
         )
         .await
@@ -709,6 +743,7 @@ mod tests {
                 group_by: &[],
                 with_clause_raw: "",
                 database_id: DatabaseId::DEFAULT,
+                if_not_exists: false,
             },
         )
         .await
@@ -726,6 +761,7 @@ mod tests {
                 group_by: &[String::from("missing_gb")],
                 with_clause_raw: "",
                 database_id: DatabaseId::DEFAULT,
+                if_not_exists: false,
             },
         )
         .await

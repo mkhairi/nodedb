@@ -38,6 +38,13 @@ pub(super) fn document_footprint(op: &DocumentOp, scope: &Scope) -> Footprint {
         DocumentOp::Register { collection, .. }
         | DocumentOp::DropIndex { collection, .. }
         | DocumentOp::BackfillIndex { collection, .. } => write_of(collection, scope),
+        DocumentOp::RegisterBatch(specs) => {
+            let mut keys = KeySet::new(scope);
+            for spec in specs {
+                keys = keys.collection(&spec.collection);
+            }
+            keys.write()
+        }
         DocumentOp::InsertSelect {
             target_collection, ..
         } => write_of(target_collection, scope),
@@ -88,6 +95,7 @@ mod tests {
             resolved_sum_targets: targets,
             rls_write_check: RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         }
     }
 
@@ -114,6 +122,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: SystemTimeScope::Current,
+            limit: None,
         };
         assert_eq!(class(delete), write(vec![key("b")]));
     }
@@ -174,7 +183,9 @@ mod tests {
             rls_filters: Vec::new(),
             system_time: SystemTimeScope::Current,
             valid_at_ms: None,
+            include_version: false,
         };
+
         assert_eq!(class(get), Footprint::Keys(vec![key("a")]));
     }
 }

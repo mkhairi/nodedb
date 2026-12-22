@@ -1103,6 +1103,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             declared_primary_key: None,
             system_time: nodedb_types::SystemTimeScope::Current,
+            limit: None,
         });
 
         let resp = core.execute_stage_write(&task, TID, &plan);
@@ -1806,6 +1807,7 @@ mod tests {
             resolved_sum_targets: Vec::new(),
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             valid_time: Default::default(),
+            expected_version: None,
         })
     }
 
@@ -3218,6 +3220,7 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            limit: None,
         });
         for plan in [&update, &delete] {
             let staged = src.execute_stage_write(&make_stage_task(txn), TID, plan);
@@ -4584,6 +4587,7 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::Current,
             returning: None,
             rls_filters: Vec::new(),
+            limit: None,
         });
         for plan in [&insert, &delete] {
             let staged = core.execute_stage_write(&make_stage_task(txn), TID, plan);

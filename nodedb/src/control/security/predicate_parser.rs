@@ -375,19 +375,25 @@ fn parse_compare_op(tokens: &[String], pos: &mut usize) -> Result<CompareOp, Pre
 pub fn validate_auth_refs(predicate: &RlsPredicate) -> crate::Result<()> {
     let known_fields = [
         "id",
+        "sub",
         "username",
         "email",
         "tenant_id",
+        "tenant_key",
         "org_id",
         "org_ids",
         "roles",
         "groups",
         "permissions",
+        "scopes",
+        "impersonated_by",
+        "act",
         "status",
         "auth_method",
         "auth_time",
         "session_id",
         "database_id",
+        "risk_score",
     ];
 
     fn check(pred: &RlsPredicate, known: &[&str]) -> crate::Result<()> {
@@ -526,6 +532,34 @@ mod tests {
                 op: CompareOp::Eq,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn tenant_key_parses_and_validates() {
+        let pred = parse_predicate("tenant_id = $auth.tenant_key").expect("parse tenant_key");
+        validate_auth_refs(&pred).expect("tenant_key must be a known $auth field");
+        assert!(matches!(
+            &pred,
+            RlsPredicate::Compare {
+                field,
+                op: CompareOp::Eq,
+                value: PredicateValue::AuthRef(auth_field),
+            } if field == "tenant_id" && auth_field == "tenant_key"
+        ));
+    }
+
+    #[test]
+    fn sub_parses_and_validates_like_id() {
+        let pred = parse_predicate("owner_id = $auth.sub").expect("parse $auth.sub");
+        validate_auth_refs(&pred).expect("$auth.sub must be a known $auth field");
+        assert!(matches!(
+            &pred,
+            RlsPredicate::Compare {
+                field,
+                op: CompareOp::Eq,
+                value: PredicateValue::AuthRef(auth_field),
+            } if field == "owner_id" && auth_field == "sub"
         ));
     }
 }

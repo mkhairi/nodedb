@@ -14,9 +14,9 @@ use super::{
     alert_rule, api_key, array, auth_user, backup_schedule, change_stream, checkpoint, clone_cow,
     collection, column_stats, consumer_group, continuous_aggregate, credential, custom_type,
     database, function, index_registry, materialized_view, mirror_cut, oidc_provider, owner,
-    permission, procedure, quota, redaction, retention_policy, rls, role, schedule, scope_grant,
-    scope_quota, sequence, spatial_ref_sys, streaming_materialized_view, synonym_group, tenant,
-    topic, trigger, user, vector, wal_tombstone,
+    permission, procedure, push_provider, quota, redaction, retention_policy, rls, role, schedule,
+    scope_grant, scope_quota, sequence, spatial_ref_sys, streaming_materialized_view,
+    synonym_group, tenant, topic, trigger, user, vector, wal_tombstone,
 };
 
 /// Apply `entry` to `catalog`.
@@ -248,8 +248,9 @@ fn apply_to_inner(entry: &CatalogEntry, catalog: &SystemCatalog) -> crate::Resul
             database_id,
             tenant_id,
             name,
+            collection,
             ..
-        } => index_registry::delete(*database_id, *tenant_id, name, catalog),
+        } => index_registry::delete(*database_id, *tenant_id, name, collection, catalog),
         CatalogEntry::PutOwner(stored) => owner::put(stored, catalog),
         CatalogEntry::DeleteOwner {
             object_type,
@@ -302,6 +303,12 @@ fn apply_to_inner(entry: &CatalogEntry, catalog: &SystemCatalog) -> crate::Resul
             quota::put_database(*db_id, record, catalog)
         }
         CatalogEntry::DeleteDatabaseQuota { db_id } => quota::delete_database(*db_id, catalog),
+        entry @ (CatalogEntry::PutEmergencyLockdown { .. }
+        | CatalogEntry::ClearEmergencyLockdown
+        | CatalogEntry::PutRecoveryKey { .. }
+        | CatalogEntry::ClearRecoveryKey
+        | CatalogEntry::PutBlacklistEntry { .. }
+        | CatalogEntry::DeleteBlacklistEntry { .. }) => super::emergency::apply(entry, catalog),
         CatalogEntry::PutTenantQuota {
             db_id,
             tenant_id,
@@ -463,6 +470,12 @@ fn apply_to_inner(entry: &CatalogEntry, catalog: &SystemCatalog) -> crate::Resul
         CatalogEntry::DropCredential { tenant_id, name } => {
             credential::remove(*tenant_id, name, catalog)
         }
+        CatalogEntry::PutPushProvider(row) => push_provider::put(row, catalog),
+        CatalogEntry::DeletePushProvider {
+            database_id,
+            tenant_id,
+            provider,
+        } => push_provider::remove(*database_id, *tenant_id, provider, catalog),
         // Applied by `apply_to`, which reports Unchanged or Refused outcomes.
         CatalogEntry::RebootstrapMirror { .. } | CatalogEntry::AdoptDeactivationTime { .. } => {
             Ok(())

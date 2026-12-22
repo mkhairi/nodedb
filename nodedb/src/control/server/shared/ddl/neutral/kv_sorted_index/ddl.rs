@@ -51,14 +51,31 @@ pub async fn create_sorted_index(
         database_id,
         "sorted indexes",
     )?;
-    // Extract index name.
+    // Extract optional IF NOT EXISTS and index name token-by-token so
+    // arbitrary whitespace (tabs, newlines, repeated spaces) is accepted.
     let rest = nodedb_types::strip_prefix_ascii_case_insensitive(sql, "CREATE SORTED INDEX ")
         .ok_or_else(|| ddl_err("42601", "expected CREATE SORTED INDEX"))?;
-    let index_name = parse_ident_token(
-        rest.split_whitespace()
-            .next()
-            .ok_or_else(|| ddl_err("42601", "missing index name"))?,
-    )?;
+    let mut tokens = rest.split_whitespace();
+    let first = tokens
+        .next()
+        .ok_or_else(|| ddl_err("42601", "missing index name"))?;
+    let (if_not_exists, name_token) = if first.eq_ignore_ascii_case("IF") {
+        match (tokens.next(), tokens.next()) {
+            (Some(not_tok), Some(exists_tok))
+                if not_tok.eq_ignore_ascii_case("NOT")
+                    && exists_tok.eq_ignore_ascii_case("EXISTS") =>
+            {
+                let name = tokens
+                    .next()
+                    .ok_or_else(|| ddl_err("42601", "missing index name"))?;
+                (true, name)
+            }
+            _ => return Err(ddl_err("42601", "expected IF NOT EXISTS")),
+        }
+    } else {
+        (false, first)
+    };
+    let index_name = parse_ident_token(name_token)?;
 
     // Extract collection name after ON.
     let on_pos = find_ascii_case_insensitive(sql, " ON ")
@@ -94,17 +111,19 @@ pub async fn create_sorted_index(
     let IndexTail { key_column, window } = parse_index_tail(tail, &sort_columns)?;
 
     let tenant_id = identity.tenant_id;
-    if state
+    match state
         .credentials
         .catalog()
         .get_collection(database_id, tenant_id.as_u64(), &collection)
         .map_err(|e| DdlError::from_error(&e))?
-        .is_none()
     {
-        return Err(ddl_err(
-            "42P01",
-            format!("collection '{collection}' not found"),
-        ));
+        Some(c) if c.is_active => {}
+        _ => {
+            return Err(ddl_err(
+                "42P01",
+                format!("collection '{collection}' not found"),
+            ));
+        }
     }
 
     // The registry is keyed by name: a second index under a taken name
@@ -116,6 +135,12 @@ pub async fn create_sorted_index(
         &index_name,
         "CREATE SORTED INDEX",
     )? {
+        if if_not_exists && taken.collection == collection && taken.kind == IndexKind::Sorted {
+            return Ok(vec![DdlResult::Status {
+                command: "CREATE SORTED INDEX".to_string(),
+                rows_affected: None,
+            }]);
+        }
         return Err(ddl_err(
             "42710",
             format!(

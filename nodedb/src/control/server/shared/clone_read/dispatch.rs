@@ -130,6 +130,15 @@ pub(super) async fn dispatch_augmented(
         _ => HashSet::new(),
     };
 
+    // A point read the target answers is final. Its bytes can be any stored
+    // value, a msgpack array among them, so they are not reshaped.
+    if matches!(target_plan_kind, PlanKind::SingleDocument)
+        && kv_tail.is_none()
+        && !target_resp.payload.is_empty()
+    {
+        return Ok(target_resp);
+    }
+
     let mut merged_payload = wrap_single_map_as_array(target_resp.payload.as_ref().to_vec());
 
     for source_task in source_tasks {
@@ -154,6 +163,7 @@ pub(super) async fn dispatch_augmented(
             source_task.tenant_id,
             &source_task.plan,
             source_resp.payload.as_ref(),
+            source_resp.status != crate::bridge::envelope::Status::NotFound,
         )?;
         // KvOp::Get responses arrive as a single map; normalize to a
         // 1-element array so tombstone filters and merge work uniformly.
@@ -203,7 +213,13 @@ pub(super) async fn dispatch_augmented(
         merged_payload = unwrap_single_row(merged_payload);
     }
 
+    let status = if !merged_payload.is_empty() {
+        crate::bridge::envelope::Status::Ok
+    } else {
+        target_resp.status
+    };
     Ok(Response {
+        status,
         payload: merged_payload.into(),
         ..target_resp
     })

@@ -303,6 +303,30 @@ impl TextFields {
         if self.edge_id.is_some() {
             n += 1;
         }
+        if self.request_auth.is_some() {
+            n += 1;
+        }
+        if self.expected_version.is_some() {
+            n += 1;
+        }
+        if self.as_of_ms.is_some() {
+            n += 1;
+        }
+        if self.valid_at_ms.is_some() {
+            n += 1;
+        }
+        if self.stream_name.is_some() {
+            n += 1;
+        }
+        if self.consumer_group.is_some() {
+            n += 1;
+        }
+        if self.partition.is_some() {
+            n += 1;
+        }
+        if self.credits.is_some() {
+            n += 1;
+        }
         n
     }
 }
